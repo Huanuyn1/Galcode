@@ -13,6 +13,8 @@ figure/.DS_Store
 vendor/
 
 # Do not redistribute copyrighted Live2D runtime/model assets in the public repo.
+# runtime/ is a local copy used with --live2d-runtime-dir; obtain it separately.
+runtime/
 figure/mygo/
 figure/_mtn_exp/
 figure/chara/

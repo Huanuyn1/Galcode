@@ -2761,6 +2761,7 @@ async function copyCharaLive2DForWebGAL(asset, gameDir, copied) {
   }
 
   await copyCharaSharedLibrary(info.charaRoot, gameDir, copied);
+  await copyCharaMtnExp(asset, info, gameDir, copied);
 
   const modelRelativePath = path.relative(modelRoot, asset.path).split(path.sep).join("/");
   const webgalPath = `chara/${relToCharaRoot}/${modelRelativePath}`;
@@ -2797,8 +2798,48 @@ async function copyCharaSharedLibrary(charaRoot, gameDir, copied) {
   });
 }
 
-async function writeLive2DEntryPoint(asset, targetDir, targetDirName, modelRelativePath) {
-  if (!asset.paramImport) return `live2d/${targetDirName}/${modelRelativePath}`;
+// Cubism 2.1 的 chara 包把动作/表情放在 `<角色>/.mtn_exp/` 里，model.json 用
+// `../.mtn_exp/motions/PARAM_IMPORT__37/<角色key>/angry01.mtn` 这种上一级相对路径引用。
+// 上面的 copyDir 只复制了 `<角色>/<服装>/`，所以必须把引用到的那几棵子树补到
+// `game/figure/chara/<角色>/.mtn_exp/`，让 `../.mtn_exp/...` 在产物布局里仍然解析。
+// 整棵 .mtn_exp 每角色约 15MB（含全部 11 个角色的副本），只复制模型真正引用的目录。
+async function copyCharaMtnExp(asset, info, gameDir, copied) {
+  const modelJson = await fs.readFile(asset.path, "utf8").then((text) => JSON.parse(text)).catch(() => null);
+  if (!modelJson || modelJson.FileReferences) return;
+
+  const wanted = new Set();
+  const collect = (file) => {
+    const value = String(file || "").replace(/\\/g, "/");
+    if (!value.startsWith("../")) return;
+    const rel = path.posix.normalize(value).replace(/^\.\.\//, "");
+    const parts = rel.split("/").filter(Boolean);
+    const at = parts.indexOf(".mtn_exp");
+    if (at < 0 || parts.length < at + 3) return;
+    // .mtn_exp/<motions|expressions>/<组>/<角色key>/… → 复制前四段，
+    // 即 `.mtn_exp/motions/PARAM_IMPORT__37/anon/`、`.mtn_exp/expressions/__base__/anon/`。
+    wanted.add(parts.slice(at, at + 4).join("/"));
+  };
+  for (const entries of Object.values(modelJson.motions || {})) {
+    for (const entry of Array.isArray(entries) ? entries : []) collect(entry.File || entry.file);
+  }
+  for (const entry of Array.isArray(modelJson.expressions) ? modelJson.expressions : []) {
+    collect(entry.File || entry.file);
+  }
+  if (!wanted.size) return;
+
+  const characterRoot = path.join(info.charaRoot, info.characterDir);
+  const targetCharacterRoot = path.join(gameDir, "figure", "chara", info.characterDir);
+  for (const rel of wanted) {
+    const source = path.join(characterRoot, ...rel.split("/"));
+    if (!fssync.existsSync(source)) continue;
+    const marker = `live2d:chara-mtn-exp:${path.join(targetCharacterRoot, ...rel.split("/"))}`;
+    if (copied.has(marker)) continue;
+    await copyDir(source, path.join(targetCharacterRoot, ...rel.split("/")));
+    copied.set(marker, true);
+  }
+}
+
+async function writeLive2DEntryPoint(asset, targetDir, targetDirName, modelRelativePath) {  if (!asset.paramImport) return `live2d/${targetDirName}/${modelRelativePath}`;
   const jsonlName = "galcode-model.jsonl";
   const lines = [
     JSON.stringify({
