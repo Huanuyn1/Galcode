@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-import { launchDsh, setupDshProfile, doctorDsh, readGalcodeVersion, DSH_TUI_PACKAGE } from "../src/dsh-profile.mjs";
+import { launchDsh, setupDshProfile, setupAppProfile, doctorDsh, readGalcodeVersion, DSH_TUI_PACKAGE, DSH_APP_PROFILE_NAME } from "../src/dsh-profile.mjs";
 
 // Galcode entry dispatch.
-//   galcode                 → the dsh-based Galcode studio (TUI)
-//   galcode setup|doctor    → dsh profile setup / environment checks
-//   galcode cli <sub> ...   → the legacy CLI in src/galcode.js
-//   galcode <legacy-sub>    → one-line migration hint, then runs `cli <sub>`
+//   galcode                       → the dsh-based Galcode studio (TUI)
+//   galcode setup|doctor          → dsh profile setup / environment checks
+//   galcode setup-app|app         → install into an existing host profile (DSH-Go app)
+//   galcode cli <sub> ...         → the legacy CLI in src/galcode.js
+//   galcode <legacy-sub>          → one-line migration hint, then runs `cli <sub>`
 const LEGACY_COMMANDS = new Set([
   "agent", "chat", "interactive", "configure", "download-assets",
   "install-live2d-runtime", "prepare-live2d", "index", "discuss",
@@ -45,6 +46,8 @@ function printHelp() {
 Usage:
   galcode                       启动 Galcode 创作台(dsh TUI,首次运行自动初始化)
   galcode setup                 初始化/修复 dsh profile(幂等,可重复运行)
+  galcode setup-app [--profile <名字>]
+                                装进已存在的宿主 profile(如 DSH-Go 手机 App 的 web)
   galcode doctor                检查运行环境(Node、dsh、profile、WebGAL、Live2D、ffmpeg)
   galcode cli <子命令>           旧版 CLI:agent / discuss / yolo / make / compile / preview /
                                 record / browser / configure / index / download-assets /
@@ -68,6 +71,19 @@ if (first === "cli") {
   runLegacy(argv.slice(1));
 } else if (first === "setup" && !hasLegacySetupFlags(argv.slice(1))) {
   await setupDshProfile().catch(reportError);
+} else if (first === "setup-app" || first === "app") {
+  // Install into a profile that already exists on this machine (the DSH-Go
+  // phone app manages its own `web` profile and boots its own host, so unlike
+  // `setup` there is no dsh-tui and no launcher — just the bundle + verify.
+  const rest = argv.slice(1);
+  const profileFlag = rest.find((arg) => arg.startsWith("--profile"));
+  const profileArg = profileFlag && profileFlag.includes("=")
+    ? profileFlag.slice("--profile=".length)
+    : (profileFlag ? rest[rest.indexOf(profileFlag) + 1] : undefined);
+  await setupAppProfile({ profile: profileArg }).catch((error) => {
+    reportError(error);
+    return undefined;
+  });
 } else if (first === "doctor") {
   await doctorDsh({ advisory: argv.slice(1).includes("--advisory") }).catch(reportError);
 } else if (first === "--version" || first === "-V" || first === "version") {

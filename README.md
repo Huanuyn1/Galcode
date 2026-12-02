@@ -111,6 +111,26 @@ galcode setup     # 只初始化/修复 dsh profile（幂等，可重复运行�
 
 `doctor` 中 Live2D runtime、ffmpeg 和录制浏览器是 WARN 级（缺了不影响核心流程），其余是必需项。
 
+## 装进已有宿主（DSH-Go / 自带 profile 的应用）
+
+`galcode setup` 面向 Galcode 自管的 TUI profile（会安装 `@deepseek-harness-tui/dsh-tui` 并自起一个 dsh 进程）。如果你已经在用别人管好的 dsh profile——典型是 **DSH-Go 手机 App**，它自己维护 `web` profile 并自带宿主——用 `setup-app` 把 Galcode 直接组合进去，不碰 TUI、不装启动器：
+
+```bash
+galcode setup-app                     # 默认装进 web profile
+galcode setup-app --profile <名字>    # 指定其它已存在的 profile
+```
+
+它只做两件事：把 `dsh-galcode` bundle `add link:` 进目标 profile 并写进 `dsh.profile.bundles`，然后跑 `dsh --profile <p> --dump-config` 自检 `mcp-galcode` / `preset-galcode` 是否真的组合进去了。幂等，可重复运行。
+
+装好之后宿主里会多出 10 个 `galcode_*` MCP 工具（`validate_story`、`compile_story`、`preview_start` / `preview_stop`、`render_video`、`job_status`、`cancel_job`、`list_outputs`、`read_output`、`read_log`），以及 `galcode` 导演人格与技能。
+
+两个和宿主共处有关的注意点：
+
+- **不改宿主的模型配置。** bundle 里没有 `agent-default-model` 覆盖，你原先选定的 provider / model 不会被冲掉。
+- **不改宿主的 preset 注册表。** bundle 只声明自己的 `preset-galcode`；`agent-preset-registry` 保持宿主自己的取值。想让 Galcode 人格成为默认，需按宿主的方式自行 opt-in。
+
+引擎路径全部以 Galcode 安装目录（`PROJECT_ROOT`，可用 `GALCODE_ROOT` 覆盖）为锚点解析，不依赖进程 cwd，所以宿主从任何工作区目录调用 `galcode_*` 工具都能正确找到 `vendor/webgal-mygo`。
+
 ## 旧版 CLI（galcode cli）
 
 TUI 之外，旧版命令行仍然完整保留，通过 `cli` 前缀进入（直接写 `galcode <子命令>` 也能跑，会打印一行迁移提示）：
@@ -144,6 +164,25 @@ galcode cli record outputs/<作品名> --duration 60 --fps 30 --out outputs/<作
 模式：`--mode deterministic`（默认，`HeadlessExperimental.beginFrame` 驱动虚拟帧时钟逐帧渲染，页内 rAF / performance.now / Date.now / setTimeout 统一虚拟化到帧时钟，动作与台词节奏与墙钟渲染耗时解耦，出片始终丝滑）；`--mode realtime`（ paced CDP 截图管线，墙钟节奏，机器负载高时会掉帧，仅用于快速预览）。旧的 `--capture electron|screenshot` 已被 `--mode realtime|deterministic` 取代。超时规则：realtime 为 `max(180s, duration*2+180s)`，deterministic 为 `max(180s, duration*8+180s)`；ffmpeg 已写出文件时容忍非零退出（保留半成品）。需要 ffmpeg；浏览器完整性（二进制+资源文件清单）和能力探针（CDP `HeadlessExperimental.beginFrame`）在录制前自检，失败自动重新下载，`galcode doctor` 可查看状态。
 
 deterministic 有两条驱动链：默认 beginFrame（最省 CDP 往返）；宿主上 beginFrame 把浏览器进程搞崩（如 macOS 26 arm64 的 SIGTRAP）时自动回退到 vt-policy 驱动（页内虚拟时钟 + 逐帧 CDP tick + screencast 推送帧，不依赖任何 begin-frame 开关），回退结果会写进 `.galcode/browser/manifest.json` 让下次直接用。`galcode browser probe` 可忽略缓存现场重测浏览器能力。vt-policy 默认使用 screencast，静态画面复用上一帧，可用 `GALCODE_VT_CAPTURE=screenshot` 回退同步截图。
+
+### ARM 与国内网络（手机 / 树莓派等 aarch64 主机）
+
+Chrome for Testing 官方提供 `linux-arm64` 构建，Galcode 在 aarch64 上会自动选它，无需改代码（`detectBrowserPlatform()` 返回的枚举名 `linux_arm` 是 puppeteer 的历史命名，实际下载路径是 `linux-arm64`）。
+
+国内网络建议先把镜像指向 npmmirror，再首次录制（**注意镜像路径是 `binaries/chrome-for-testing`，没有 `-public` 后缀**）：
+
+```bash
+export GALCODE_CHROME_DOWNLOAD_BASE_URL=https://cdn.npmmirror.com/binaries/chrome-for-testing
+galcode cli record outputs/<作品名> --fps 30
+```
+
+ARM Linux 上 chrome-headless-shell 需要 NSS 运行库，缺了会报 `error while loading shared libraries: libnspr4.so`：
+
+```bash
+sudo apt-get install -y libnss3 libnspr4    # Debian / Ubuntu
+```
+
+装完用 `galcode browser probe` 确认能力探针通过（应输出 `{"ok": true}`）。
 
 macOS 的 realtime/vt-policy 链默认尝试 ANGLE Metal 硬件渲染，启动失败自动回退软件渲染；可用 `GALCODE_GPU=swiftshader` 强制关闭硬件加速，或用 `GALCODE_GPU=metal` 显式指定。设置 `GALCODE_RECORD_PROFILE=1` 会在日志中输出初始化、tick、CDP 帧采集、base64 解码和 ffmpeg 写入的分阶段耗时。
 
@@ -211,7 +250,7 @@ outputs/<作品名>/
 ## 项目结构
 
 ```text
-bin/galcode.js             入口分发：TUI / setup / doctor / cli 旧命令
+bin/galcode.js             入口分发：TUI / setup / setup-app / doctor / cli 旧命令
 bin/galcode-mcp.js         MCP 服务器入口
 src/dsh-profile.mjs        dsh profile 初始化、启动、doctor
 src/galcode.js             旧版 CLI 核心

@@ -20,9 +20,17 @@ import { probeCubismCoreGeneration } from "./live2d-compat.mjs";
 // npm/pnpm `.cmd` shim, so no Windows shell normalization is required.
 
 export const DSH_PROFILE_NAME = "galcode";
+// The TUI bundle is OPTIONAL. It is what makes the dedicated desktop `galcode`
+// profile usable in a terminal, but a host-owned profile (DSH-Go's `web`
+// profile, or any other GUI app) composes the very same `dsh-galcode` bundle
+// into an app that already has its own UI. `@deepseek-harness-tui` is also not
+// mirrored everywhere, so treating it as required would make `galcode setup`
+// fail on hosts where the bundle alone is perfectly usable.
 export const DSH_TUI_PACKAGE = "@deepseek-harness-tui/dsh-tui";
 export const DSH_TUI_VERSION = "0.13.0";
 export const DSH_BUNDLE_PACKAGE = "dsh-galcode";
+// The profile a DSH-Go-style host app composes into (see setupAppProfile).
+export const DSH_APP_PROFILE_NAME = "web";
 const DSH_BASE_BUNDLE = "@deepseek-ai/dsh-base";
 const DSH_HOME_ENV = "DSH_HOME";
 const DSH_HOME_DIR_NAME = ".dsh";
@@ -309,11 +317,26 @@ export function profileReadiness(manifest, profileDir) {
     return problems;
   }
   const bundles = manifest?.dsh?.profile?.bundles ?? [];
-  for (const required of [DSH_BASE_BUNDLE, DSH_TUI_PACKAGE, DSH_BUNDLE_PACKAGE]) {
+  for (const required of [DSH_BASE_BUNDLE, DSH_BUNDLE_PACKAGE]) {
     if (!bundles.includes(required)) problems.push(`bundle list missing ${required}`);
   }
   const nodeModules = path.join(profileDir, "node_modules");
-  if (!fssync.existsSync(path.join(nodeModules, ...DSH_TUI_PACKAGE.split("/")))) problems.push(`${DSH_TUI_PACKAGE} not installed`);
+  if (!fssync.existsSync(path.join(nodeModules, DSH_BUNDLE_PACKAGE))) problems.push(`${DSH_BUNDLE_PACKAGE} not installed`);
+  return problems;
+}
+
+// Same checks, but a profile that is *hosted* by an app (harness web UI,
+// DSH-Go, ...) already ships its own base bundle and UI bundle; only the
+// dsh-galcode layer and its MCP bridge have to be present.
+export function hostProfileReadiness(manifest, profileDir) {
+  const problems = [];
+  if (!manifest) {
+    problems.push("package.json missing");
+    return problems;
+  }
+  const bundles = manifest?.dsh?.profile?.bundles ?? [];
+  if (!bundles.includes(DSH_BUNDLE_PACKAGE)) problems.push(`bundle list missing ${DSH_BUNDLE_PACKAGE}`);
+  const nodeModules = path.join(profileDir, "node_modules");
   if (!fssync.existsSync(path.join(nodeModules, DSH_BUNDLE_PACKAGE))) problems.push(`${DSH_BUNDLE_PACKAGE} not installed`);
   return problems;
 }
@@ -338,12 +361,27 @@ export async function setupDshProfile(options = {}) {
   };
   log("installing profile bundles with dsh plugin...");
   const bundleSpec = `link:${dshGalcodeBundleDir().split(path.sep).join("/")}`;
-  const install = options.install ?? (() => run(process.execPath, [
-    dsh.jsPath,
-    "plugin",
-    "--profile", DSH_PROFILE_NAME,
-    "add", `${DSH_TUI_PACKAGE}@${DSH_TUI_VERSION}`, bundleSpec
-  ], { cwd: PACKAGE_ROOT, env }));
+  // dsh-tui is best-effort: a host without that registry mirror (or a user who
+  // only wants the bundle composed into their own app) must still get a
+  // working profile. Try the TUI first, then fall back to the bundle alone.
+  const install = options.install ?? (async () => {
+    try {
+      await run(process.execPath, [
+        dsh.jsPath,
+        "plugin",
+        "--profile", DSH_PROFILE_NAME,
+        "add", `${DSH_TUI_PACKAGE}@${DSH_TUI_VERSION}`, bundleSpec
+      ], { cwd: PACKAGE_ROOT, env });
+    } catch (error) {
+      log(`${DSH_TUI_PACKAGE} unavailable (${error.message}); installing ${DSH_BUNDLE_PACKAGE} only.`);
+      await run(process.execPath, [
+        dsh.jsPath,
+        "plugin",
+        "--profile", DSH_PROFILE_NAME,
+        "add", bundleSpec
+      ], { cwd: PACKAGE_ROOT, env });
+    }
+  });
   await install(profileDir, dsh);
 
   const manifest = await readProfileManifest(profileDir);
@@ -358,7 +396,12 @@ export async function setupDshProfile(options = {}) {
       cwd: profileDir,
       env: { ...env, GALCODE_MCP_SERVER: galcodeMcpServerPath() }
     });
-    const requiredRows = ["mcp-galcode", "preset-galcode", "@deepseek-ai/dsh-mcp-client", "@deepseek-ai/dsh-agent-preset", DSH_TUI_PACKAGE, DSH_BUNDLE_PACKAGE];
+    // dsh-tui is only asserted when it actually made it into the manifest; on
+    // hosts without that package the bundle alone is the supported layout.
+    const tuiInstalled = Array.isArray(manifest?.dsh?.profile?.bundles)
+      && manifest.dsh.profile.bundles.includes(DSH_TUI_PACKAGE);
+    const requiredRows = ["mcp-galcode", "preset-galcode", "@deepseek-ai/dsh-mcp-client", "@deepseek-ai/dsh-agent-preset", DSH_BUNDLE_PACKAGE]
+      .concat(tuiInstalled ? [DSH_TUI_PACKAGE] : []);
     const missing = requiredRows.filter((needle) => !dump.includes(needle));
     if (missing.length > 0) {
       const dumpLog = path.join(profileDir, "galcode-dump-config.yml");
@@ -367,10 +410,71 @@ export async function setupDshProfile(options = {}) {
     }
   });
   await verify(profileDir);
-  log("self-check OK: mcp-galcode, preset-galcode, dsh-tui, dsh-galcode all present");
+  log("self-check OK: mcp-galcode, preset-galcode, dsh-galcode all present");
   log("");
   log("Galcode profile ready. Run `galcode` to start the studio.");
   return { home, profileDir };
+}
+
+// Compose the very same dsh-galcode bundle into a profile that another app
+// owns (DSH-Go's `web` profile, a desktop harness profile, ...). The host keeps
+// its own base bundle, UI bundle, model defaults and plugin order; this only
+// adds the bundle to the list and runs `dsh plugin add`. Re-running is safe.
+export async function setupAppProfile(options = {}) {
+  const home = resolveDshHome(options.dshHome);
+  const profileName = options.profile ?? process.env.GALCODE_DSH_PROFILE ?? DSH_APP_PROFILE_NAME;
+  const profileDir = resolveProfileDir(home, profileName);
+  const log = options.log || ((line) => console.log(line));
+  log(`dsh home: ${home}`);
+  log(`host profile: ${profileDir}`);
+
+  const existing = await readProfileManifest(profileDir);
+  if (!existing) {
+    throw new Error(`profile ${profileName} does not exist at ${profileDir} — start the host app once, or pass --profile`);
+  }
+
+  const ensureDsh = options.ensureDsh || ensureDshInstallation;
+  const dsh = options.dsh || await ensureDsh({ log });
+  const pnpmBinDir = path.join(PACKAGE_ROOT, "node_modules", ".bin");
+  const env = {
+    ...process.env,
+    DSH_HOME: home,
+    PATH: `${pnpmBinDir}${path.delimiter}${process.env.PATH || ""}`
+  };
+  const bundleSpec = `link:${dshGalcodeBundleDir().split(path.sep).join("/")}`;
+  log("adding dsh-galcode to the host profile with dsh plugin...");
+  const install = options.install ?? (() => run(process.execPath, [
+    dsh.jsPath,
+    "plugin",
+    "--profile", profileName,
+    "add", bundleSpec
+  ], { cwd: PACKAGE_ROOT, env }));
+  await install(profileDir, dsh);
+
+  const manifest = await readProfileManifest(profileDir);
+  const problems = hostProfileReadiness(manifest, profileDir);
+  if (problems.length > 0) {
+    throw new Error(`host profile install incomplete: ${problems.join("; ")}`);
+  }
+
+  log("verifying composed configuration (dsh --dump-config)...");
+  const verify = options.verify ?? (async () => {
+    const dump = await collectOutput(process.execPath, [dsh.jsPath, "--profile", profileName, "--dump-config"], {
+      cwd: profileDir,
+      env: { ...env, GALCODE_MCP_SERVER: galcodeMcpServerPath() }
+    });
+    const missing = ["mcp-galcode", "preset-galcode", DSH_BUNDLE_PACKAGE].filter((needle) => !dump.includes(needle));
+    if (missing.length > 0) {
+      const dumpLog = path.join(profileDir, "galcode-dump-config.yml");
+      await fs.writeFile(dumpLog, dump, "utf8");
+      throw new Error(`dump-config self-check failed, missing: ${missing.join(", ")} (full dump: ${dumpLog})`);
+    }
+  });
+  await verify(profileDir);
+  log(`self-check OK: mcp-galcode + preset-galcode composed into profile "${profileName}"`);
+  log("");
+  log(`Galcode tools are now available in the host app (profile: ${profileName}).`);
+  return { home, profileDir, profileName };
 }
 
 // Launch dsh with the galcode profile, inheriting the terminal for the TUI.

@@ -22,7 +22,24 @@ import { readGalcodeVersion } from "./dsh-profile.mjs";
 const isWindows = process.platform === "win32";
 const isMac = process.platform === "darwin";
 const PROJECT_ROOT = resolveProjectRoot();
-process.chdir(PROJECT_ROOT);
+
+// The legacy CLI resolves relative paths (outputs/, work/, .galcode/) against
+// the project root, so it needs the cwd anchored there.  Doing that at import
+// time used to be acceptable because bin/galcode.js was the only importer — but
+// a host application (DSH, a test runner, another package) also imports this
+// module and must NOT have its working directory silently rewritten.  Anchor it
+// when the CLI actually runs instead; engine/vendor paths never rely on the cwd
+// (see resolveEngineDir / resolveVendorRoot).
+function ensureProjectCwd() {
+  if (process.cwd() === PROJECT_ROOT) return PROJECT_ROOT;
+  try {
+    process.chdir(PROJECT_ROOT);
+  } catch {
+    // Read-only or vanished directory: relative paths still resolve because
+    // every engine path is anchored explicitly; only bare relative flags drift.
+  }
+  return PROJECT_ROOT;
+}
 
 async function extractZip(zipPath, destDir) {
   if (isWindows) {
@@ -137,9 +154,37 @@ function resolveProjectRoot() {
 }
 
 function isProjectRoot(dir) {
-  return fssync.existsSync(path.join(dir, "package.json")) &&
-    fssync.existsSync(path.join(dir, "bin", "galcode.js")) &&
-    fssync.existsSync(path.join(dir, "src", "galcode.js"));
+  if (!fssync.existsSync(path.join(dir, "package.json"))) return false;
+  // Source checkout: bin/galcode.js + src/galcode.js both exist.
+  if (fssync.existsSync(path.join(dir, "bin", "galcode.js")) &&
+      fssync.existsSync(path.join(dir, "src", "galcode.js"))) {
+    return true;
+  }
+  // Packed install (npm tarball drops src/ layout assumptions): accept any
+  // package.json that declares the galcode bin entry.
+  try {
+    const manifest = JSON.parse(fssync.readFileSync(path.join(dir, "package.json"), "utf8"));
+    const bin = manifest?.bin;
+    const hasGalcodeBin = typeof bin === "string" || Boolean(bin && bin.galcode);
+    if (manifest?.name === "galcode" && hasGalcodeBin) return true;
+  } catch {
+    // Unreadable / invalid package.json is not a usable project root.
+  }
+  return false;
+}
+
+// Engine (WebGAL) paths must never depend on the process working directory:
+// under a host such as DSH the agent runs commands from an arbitrary workspace,
+// and `PROJECT_ROOT` is the only stable anchor. An explicit flag always wins.
+function resolveEngineDir(webgalDirFlag, ...segments) {
+  const raw = webgalDirFlag || path.join("vendor", "webgal-mygo", "packages", "webgal");
+  const base = path.isAbsolute(raw) ? raw : path.join(PROJECT_ROOT, raw);
+  return segments.length > 0 ? path.join(base, ...segments) : base;
+}
+
+function resolveVendorRoot(rootFlag) {
+  const raw = rootFlag || "vendor";
+  return path.isAbsolute(raw) ? raw : path.join(PROJECT_ROOT, raw);
 }
 
 // ═══ AI 提示词（软编码）══════════════════════════════════════
@@ -309,6 +354,7 @@ function getDiscussPrompt()    { return promptStore?.discuss    || DEFAULT_DISCU
 function getBrainstormPrompt() { return promptStore?.brainstorm || DEFAULT_BRAINSTORM_PROMPT; }
 
 export async function main(argv) {
+  ensureProjectCwd();
   const { command, flags, positionals } = parseArgs(argv);
   await loadDotEnv(flags.env || ".env");
   await loadLocalConfig(flags);
@@ -970,7 +1016,7 @@ function formatAIResponse(text) {
 }
 
 async function setupRepos(flags) {
-  const root = path.resolve(flags.root || "vendor");
+  const root = resolveVendorRoot(flags.root);
   await ensureDir(root);
   const repos = [
     [DEFAULT_ENGINE_REPO, path.join(root, "WebGAL")],
@@ -989,7 +1035,7 @@ async function setupRepos(flags) {
 
 async function downloadAssetsCommand(flags) {
   const target = flags.target || "mygoxmujica";
-  const root = path.resolve(flags.root || "vendor");
+  const root = resolveVendorRoot(flags.root);
   const downloads = path.resolve(flags.downloads || "tools/downloads");
   await ensureDir(root);
   await ensureDir(downloads);
@@ -1061,7 +1107,7 @@ async function installLive2DRuntimeCommand(flags, positionals) {
   if (!sourceArg) {
     throw new Error("Pass --from <dir> containing live2d.min.js and live2dcubismcore.min.js.");
   }
-  const webgalDir = path.resolve(flags.webgalDir || "vendor/webgal-mygo/packages/webgal");
+  const webgalDir = resolveEngineDir(flags.webgalDir);
   const copied = await copyLive2DRuntime(path.resolve(sourceArg), webgalDir);
   await ensurePixiLive2DPatch(path.resolve(webgalDir, "..", ".."));
   console.log(`Installed Live2D runtime into ${path.join(webgalDir, "public", "lib")}`);
@@ -2402,7 +2448,7 @@ async function compileStory(story, manifest, outDir, flags) {
   // warn loudly when the installed core looks incompatible (moc3 version bytes
   // are exact; the core side is a documented heuristic — the authoritative
   // check runs in-page at record time).
-  const live2dCompat = await checkLive2DCompat(gameDir, path.join(path.resolve(flags.webgalDir || "vendor/webgal-mygo/packages/webgal"), "public", "lib"));
+  const live2dCompat = await checkLive2DCompat(gameDir, resolveEngineDir(flags.webgalDir, "public", "lib"));
   if (live2dCompat.warning) console.warn(`\n[Live2D] WARNING: ${live2dCompat.warning}\n`);
 
   await writeJson(path.join(outDir, "story.json"), story);
@@ -2990,7 +3036,7 @@ async function previewCommand(flags, positionals) {
 }
 
 async function startWebGALPreview(projectDir, flags) {
-  const webgalDir = path.resolve(flags.webgalDir || "vendor/webgal-mygo/packages/webgal");
+  const webgalDir = resolveEngineDir(flags.webgalDir);
   const webgalWorkspaceRoot = path.resolve(webgalDir, "..", "..");
   const publicGameDir = path.join(webgalDir, "public", "game");
   const sourceGameDir = path.join(projectDir, "game");

@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.2.0] — 2026-12-02
+
+### 装进已有宿主（DSH-Go / 自带 profile 的应用）
+
+- 新增 `galcode setup-app`（`galcode app` 为其别名）：把 `dsh-galcode` bundle `link:` 进宿主自管的 profile（默认 `web`）并写进 `dsh.profile.bundles`，然后用 `dsh --profile <p> --dump-config` 自检 `mcp-galcode` / `preset-galcode` 是否真的组合进去。幂等，可重复运行。`setup` 仍面向 Galcode 自管的 TUI profile。
+- `setup` 里安装 `@deepseek-harness-tui/dsh-tui` 改为 best-effort：宿主（DSH-Go）没有该包时不再让整个 profile 初始化失败，`profileReadiness` 的必需项也只保留 bundle 本体。
+- `cordis.patch.yml` 改为宿主中立：删除 `agent-default-model` 覆盖，不再冲掉宿主配置的 provider/model；`dsh-tui-agent-preset-registry` 覆盖保留但注明只在桌面 profile 生效，官方 Web app 的 `agent-preset-registry` 一律不动。文件里写明了 `disabled` 不能用作条件化开关的原因（`dsh-app-boot` 用 `target[key] = value`，`disabled` 会禁用目标插件本身）。
+- `mcp-galcode` 的命令解析改成「第一个存在的候选胜出」：`$GALCODE_MCP_SERVER` → `<bundle>/bin/galcode-mcp.js` → `<bundle>/../../bin/galcode-mcp.js`（本仓库 `packages/dsh-galcode/` 的布局）→ PATH 上的 `galcode-mcp`。这样 `link:` 安装从 GUI 宿主（PATH 里没有本仓库）也能拉起 stdio 服务器；统一走 `process.execPath`，Windows 上无需 shell 即可 spawn。
+- `src/galcode.js` 不再在 import 时 `process.chdir(PROJECT_ROOT)`，改为 `main()` 里的 `ensureProjectCwd()`：宿主应用导入该模块时不会被悄悄改掉工作目录。引擎/vendor 路径改由 `resolveEngineDir()` / `resolveVendorRoot()` 锚定到 `PROJECT_ROOT`（可用 `GALCODE_ROOT` 覆盖），宿主从任何工作区调用 `galcode_*` 工具都能找到 `vendor/webgal-mygo`。`isProjectRoot()` 增加 packed install 分支（`package.json` 的 `name === "galcode"` 且声明 bin 即认可）。
+
+### 录制（白底 / 首帧）
+
+- 修复整片白底：三处根因都在标题页交互与 WebGL 上下文探测上。(1) 标题页三层全屏遮罩（`.title-enter__container`、`.title-enter-container__center-text`、`.html-body__title-enter`）带 `pointer-events: auto`，`page.mouse.click()` 全部落在遮罩上，菜单按钮只收到 hover，剧目从未开始却误报「Entered the story」——改为隐藏遮罩后在页内精确匹配「开始游戏」并派发完整事件序列。(2) `isTitleVisible` 旧实现要求元素 `children.length === 0`，而真实按钮是有子节点的 wrapper（文本节点 rect 为 0x0），导致判定恒 false 提前退出——改为按元素精确文本匹配并过滤过小 rect；标题页判定也改为逐元素匹配，避免把剧情里的「回想/LOG」按钮误判成标题页而中途中止。(3) `ensureWebGLContextReady` 的 24 秒轮询在 headless SwiftShader 下恒为 lost，等待期间 WebGAL 退回主菜单清空 `#ebg`——换成一次性 `probeWebGLContext()` + `activateDomStage()` 隐藏失效 canvas、揭示 DOM 背景层。
+- 修复每片首帧白帧：`Page.startScreencast` 最初几帧仍是改动前的合成面，`captureViaScreencast` 现在等到首个帧后再 `sleep(600)` 丢弃陈旧缓冲、循环等新帧（3 秒上限）才开始计时；`frames === 0 && latest` 时兜底写一帧，中止也能留下可播放文件。
+- `prepareWebGALPage` 增加 WebGAL 根元素探测（`#ebg` / `.App` / `#pixiCanvas` / `.html-body__title-enter`），非 WebGAL 页面直接跳过标题绕过逻辑，不再给普通页面白等 30 秒。
+- 验收：20 秒成片 600 帧逐帧统计白帧为 0；测试 145 passed / 1 skipped。
+
+### ARM 与国内网络
+
+- README 新增 aarch64 宿主说明：Chrome for Testing 的 `linux-arm64` 构建开箱可用，国内镜像指 `https://cdn.npmmirror.com/binaries/chrome-for-testing`（注意没有 `-public` 后缀），ARM Linux 需 `libnss3 libnspr4`。
+
 ## [1.1.0] — 2026-10-27
 
 ### DSH 与创作编排
