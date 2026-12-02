@@ -186,43 +186,43 @@ importers:
   packages/dsh-galcode:
     dependencies:
       '@deepseek-ai/dsh':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(2d03925acd3ffc991faf19f6064fc656)
       '@deepseek-ai/dsh-agent-default-model':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(5a5f69dac67942c6551ebcc62d37d3ac)
       '@deepseek-ai/dsh-agent-preset':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(@deepseek-ai/cordis-plugin-loader@1.0.5)(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-agent-preset-registry@0.2.0-rc.2(1737a92140deaad04e6dcaa0b75a0c5e))
       '@deepseek-ai/dsh-agent-preset-registry':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(1737a92140deaad04e6dcaa0b75a0c5e)
       '@deepseek-ai/dsh-mcp-client':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(4f0df4fd67df1f951ab027e4a0172f10)
       '@deepseek-ai/dsh-persona':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-system-prompt@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-llm@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-scope@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))))
       '@deepseek-ai/dsh-skill-filesystem':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-fs@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-brand@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-llm@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-sandbox@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-llm@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-session@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-scope@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))))))(@deepseek-ai/dsh-home-paths@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-skill@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-llm@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-scope@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))))
       '@deepseek-ai/dsh-tool-ask-user':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(16d4e17cbc6c9ea80d47d8f776e8cc2a)
       '@deepseek-ai/dsh-tool-bash':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(a632ae4dffe8177db68afb0fa35acac0)
       '@deepseek-ai/dsh-tool-fs':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(bf0da04cc963a4827c7c5eca38b096b0)
       '@deepseek-ai/dsh-tool-pwsh':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(a632ae4dffe8177db68afb0fa35acac0)
       '@deepseek-ai/dsh-tool-skill':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-agent@0.2.0-rc.2(fee0e653b72a3883e0f0da2d9a46bb50))(@deepseek-ai/dsh-llm@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-skill@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-llm@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-scope@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))))(@deepseek-ai/dsh-tools@0.2.0-rc.2(52b5a8ab481be2b3d891c22a71641755))
       '@deepseek-ai/dsh-tool-todo':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || >=0.2.2-rc.1 <0.3.0
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-agent@0.2.0-rc.2(fee0e653b72a3883e0f0da2d9a46bb50))(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))(@deepseek-ai/dsh-session-projection@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-session@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-scope@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)))))(@deepseek-ai/dsh-session@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-scope@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.4))))(@deepseek-ai/dsh-tools@0.2.0-rc.2(52b5a8ab481be2b3d891c22a71641755))
 
 packages:
