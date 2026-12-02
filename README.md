@@ -131,6 +131,60 @@ galcode setup-app --profile <名字>    # 指定其它已存在的 profile
 
 引擎路径全部以 Galcode 安装目录（`PROJECT_ROOT`，可用 `GALCODE_ROOT` 覆盖）为锚点解析，不依赖进程 cwd，所以宿主从任何工作区目录调用 `galcode_*` 工具都能正确找到 `vendor/webgal-mygo`。
 
+### 给 LLM / 编码代理的安装指路
+
+如果你要让 Claude Code、Codex、Cursor 等代理完成安装，可以把下面整段交给它。这里的 bundle 是**当前克隆仓库里的** `packages/dsh-galcode`，不是另一个 npm 包；`setup-app` 会用 `link:` 把它装进宿主已有的 profile。
+
+```text
+请在这台机器从源码安装 Galcode，并把 dsh-galcode 插件装入我已经存在的 dsh profile。
+默认使用 web profile；如果我另外给了 profile 名字，就使用我给出的名字。
+
+操作约束：
+- 先检查 node --version 和 git --version；Node 必须满足 ^22.19 或 >=24。
+- 开始下载 WebGAL 引擎或约 120MB 的 Chromium、执行 sudo、安装系统包或全局命令前，
+  先说明会修改什么、下载多少内容，并征得我的同意。
+- 不要删除或覆盖已有仓库，不要执行 git reset --hard / git clean。
+  如果 Galcode 目录已存在，先检查 remote 和工作区状态，再让我确认如何复用。
+- 不要覆盖宿主的 provider/model、agent-default-model 或 preset 注册表；
+  不要伪造安装结果，不要把 API key 打印到日志里。
+
+按这个顺序安装：
+1. 如果当前没有可复用的 Galcode 源码，执行：
+   git clone https://github.com/Huanuyn1/Galcode.git
+   cd Galcode
+
+2. 在仓库根目录安装与 pnpm-lock.yaml 一致的 Node 依赖：
+   npx --yes pnpm@12.9.1 install --frozen-lockfile
+   如果 frozen-lockfile 报错，停止并报告，不要擅自改用会重写锁文件的安装方式。
+
+3. 确认宿主至少启动过一次、目标 profile 已存在，然后装载插件：
+   node bin/galcode.js setup-app --profile web
+   这个命令会执行 dsh plugin add link:...，并通过 --dump-config 自检
+   mcp-galcode、preset-galcode 和 dsh-galcode。若 profile 不存在，停止并请我
+   先启动宿主 App，不要自行创建一个假的 profile。
+
+4. 安装 WebGAL 引擎、引擎依赖和 parser 构建：
+   node scripts/galcode-bootstrap.mjs install
+   该安装器也会在 Unix 上创建 ~/.local/bin/galcode 启动 shim；
+   可用 GALCODE_BIN_DIR 指定其他位置。
+
+5. 如果我要录制视频，先运行 ffmpeg -version。缺少 ffmpeg 时，在征得我同意后
+   按系统安装，例如：
+   Ubuntu / Debian: sudo apt-get update && sudo apt-get install -y ffmpeg
+   macOS:           brew install ffmpeg
+   Windows:         winget install Gyan.FFmpeg
+   录制浏览器会在首次录制时自动下载，可用下面的命令查看状态，不要重复下载：
+   node bin/galcode.js cli browser status
+
+6. 最后验证并如实汇报：
+   node bin/galcode.js doctor --advisory
+   告诉我实际执行的命令、源码目录、目标 profile、插件自检结果，以及剩余的
+   [MISS] / [WARN]。doctor --advisory 返回 0 不代表所有组件都已就绪。
+
+Live2D SDK runtime 和官方模型有单独版权边界，不要把它们当普通依赖从不明来源
+自动下载。缺少时只需指向 README 的“Live2D 配布与版权边界”章节，让我提供合法文件。
+```
+
 ## 旧版 CLI（galcode cli）
 
 TUI 之外，旧版命令行仍然完整保留，通过 `cli` 前缀进入（直接写 `galcode <子命令>` 也能跑，会打印一行迁移提示）：
