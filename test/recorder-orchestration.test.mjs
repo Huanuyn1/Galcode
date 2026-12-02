@@ -1,8 +1,15 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { recordProject, resolveRecordMode, recordTimeoutMs } from "../src/recorder/index.mjs";
+
+// These tests inject every browser/recorder boundary already; ffmpeg is an
+// external process boundary too, not a prerequisite for testing orchestration.
+vi.mock("../src/recorder/ffmpeg.mjs", async (importOriginal) => ({
+  ...(await importOriginal()),
+  assertFfmpegAvailable: vi.fn(async () => {})
+}));
 
 // Orchestration contracts: flag mapping, timeout rule, and — the regression
 // that hung the CLI — the auto-started preview server is killed even when the
