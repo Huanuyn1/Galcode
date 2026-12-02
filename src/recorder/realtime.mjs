@@ -148,8 +148,6 @@ async function captureViaScreencast({ session, encoder, fps, durationSec, width,
 
   const frameMs = 1000 / fps;
   const totalFrames = Math.max(1, Math.round(durationSec * fps));
-  let frames = 0;
-  let uniqueFrames = 0;
   let duplicated = 0;
   try {
     await session.send("Page.startScreencast", {
@@ -159,14 +157,25 @@ async function captureViaScreencast({ session, encoder, fps, durationSec, width,
       maxHeight: height,
       everyNthFrame: 1
     });
-    const started = Date.now();
+    const firstDeadline = Date.now() + 5000;
     // First frame can take a moment; without one there is nothing to write.
-    const firstDeadline = started + 5000;
     while (!latest && Date.now() < firstDeadline) {
       await Promise.race([new Promise((resolve) => waiters.push(resolve)), sleep(250)]);
     }
     if (!latest) throw new Error("Page.startScreencast produced no frames within 5s");
     let writtenBuffer = null;
+    let frames = 0;
+    let uniqueFrames = 0;
+    // Discard the pipeline's stale buffers: the first frames after
+    // startScreencast are still the pre-change surface (a blank white stage),
+    // so frame 0 of every recording used to be white.
+    await sleep(600);
+    const warmBuffer = latest;
+    const freshDeadline = Date.now() + 3000;
+    while (latest === warmBuffer && Date.now() < freshDeadline) {
+      await Promise.race([new Promise((resolve) => waiters.push(resolve)), sleep(120)]);
+    }
+    const started = Date.now();
     for (let frame = 0; frame < totalFrames && !shouldStop(); frame += 1) {
       const target = started + frame * frameMs;
       const delay = target - Date.now();
@@ -178,6 +187,13 @@ async function captureViaScreencast({ session, encoder, fps, durationSec, width,
       writtenBuffer = latest;
       await writeFrame(encoder, latest);
       frames += 1;
+    }
+    // An abort that lands before the first slot still must leave a playable
+    // file, so fall back to the newest frame instead of an empty stream.
+    if (frames === 0 && latest) {
+      await writeFrame(encoder, latest);
+      frames = 1;
+      uniqueFrames = 1;
     }
     const wallSec = Math.max(0.001, (Date.now() - started) / 1000);
     log(`Screencast delivered ${delivered} compositor frames over ${wallSec.toFixed(2)}s (${(delivered / wallSec).toFixed(2)} fps delivered)`);
