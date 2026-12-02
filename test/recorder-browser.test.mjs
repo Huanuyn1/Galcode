@@ -9,6 +9,7 @@ import {
   checkInstallIntegrity,
   ensureRecorderBrowser,
   recorderBrowserStatus,
+  createRecorderPage,
   launchArgsForMode,
   launchRecorderBrowser,
   deterministicLaunchArgs
@@ -194,6 +195,40 @@ describe("recorderBrowserStatus (doctor row)", () => {
   });
 });
 
+describe("createRecorderPage", () => {
+  it("uses the persistent default context when the browser exposes one", async () => {
+    const page = { id: "default-context-page" };
+    let legacyCalls = 0;
+    const browser = {
+      defaultBrowserContext: () => ({ newPage: async () => page }),
+      newPage: async () => { legacyCalls += 1; return { id: "incognito-page" }; }
+    };
+    await expect(createRecorderPage(browser)).resolves.toBe(page);
+    expect(legacyCalls).toBe(0);
+  });
+
+  it("falls back to browser.newPage for older or headless browser mocks", async () => {
+    const page = { id: "legacy-page" };
+    let legacyCalls = 0;
+    const browser = {
+      newPage: async () => { legacyCalls += 1; return page; }
+    };
+    await expect(createRecorderPage(browser)).resolves.toBe(page);
+    expect(legacyCalls).toBe(1);
+  });
+
+  it("falls back when the default context has no newPage method", async () => {
+    const page = { id: "fallback-page" };
+    let legacyCalls = 0;
+    const browser = {
+      defaultBrowserContext: () => ({}),
+      newPage: async () => { legacyCalls += 1; return page; }
+    };
+    await expect(createRecorderPage(browser)).resolves.toBe(page);
+    expect(legacyCalls).toBe(1);
+  });
+});
+
 describe("launch args", () => {
   it("realtime args carry the proven WebGAL switches; deterministic adds begin-frame control", () => {
     const realtime = launchArgsForMode("realtime", { width: 1280, height: 720 });
@@ -230,6 +265,69 @@ describe("launch args", () => {
     expect(calls[0]).toContain("--use-angle=metal");
     expect(calls[1]).not.toContain("--use-angle=metal");
     expect(calls[1]).toContain("--enable-unsafe-swiftshader");
+  });
+});
+
+describe("mesa backend", () => {
+  afterEach(async () => {
+    const { setGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+  });
+
+  it("swaps the SwiftShader switches for the ANGLE/EGL pair under GALCODE_GPU=mesa", async () => {
+    const { setGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference("mesa");
+    const args = launchArgsForMode("realtime", { width: 1280, height: 720 });
+    expect(args).toContain("--use-gl=angle");
+    expect(args).toContain("--use-angle=gl-egl");
+    expect(args).toContain("--disable-gpu-compositing");
+    expect(args).not.toContain("--enable-unsafe-swiftshader");
+  });
+
+  it("hands llvmpipe the env that keeps its JIT from emitting SVE", async () => {
+    const { setGpuPreference, mesaBackendEnv } = await import("../src/recorder/browser.mjs");
+    setGpuPreference("mesa");
+    const env = mesaBackendEnv();
+    expect(env.GALLIVM_PERF).toBe("nopt");
+    expect(env.LIBGL_ALWAYS_SOFTWARE).toBe("1");
+    setGpuPreference(null);
+    expect(mesaBackendEnv()).toBe(null);
+  });
+
+  it("retries on Mesa when SwiftShader cannot rasterize, and remembers the backend", async () => {
+    const { ensureRecorderBrowser, setGpuPreference, currentGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+    const attempts = [];
+    const result = await ensureRecorderBrowser({
+      cacheDir: tmp,
+      log: () => {},
+      mesaAvailable: true,
+      installImpl: stubInstall(),
+      probeImpl: async () => {
+        const backend = currentGpuPreference() === "mesa" ? "mesa" : "swiftshader";
+        attempts.push(backend);
+        return backend === "mesa"
+          ? { ok: true, noSandbox: true, renderer: "ANGLE (Mesa, llvmpipe)" }
+          : { ok: false, error: "WebGL is not usable: context lost (SwiftShader)" };
+      }
+    });
+    expect(result.gpuBackend).toBe("mesa");
+    expect(attempts.filter((b) => b === "mesa")).toHaveLength(1);
+    expect(attempts[0]).toBe("swiftshader");
+    const manifest = JSON.parse(await fs.readFile(path.join(tmp, "manifest.json"), "utf8"));
+    expect(manifest.gpuBackend).toBe("mesa");
+  });
+
+  it("leaves the backend alone when the host has no Mesa to fall back to", async () => {
+    const { ensureRecorderBrowser, setGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+    await expect(ensureRecorderBrowser({
+      cacheDir: tmp,
+      log: () => {},
+      mesaAvailable: false,
+      installImpl: stubInstall(),
+      probeImpl: async () => ({ ok: false, error: "WebGL is not usable: context lost (SwiftShader)" })
+    })).rejects.toThrow(/Could not set up the recorder browser/);
   });
 });
 

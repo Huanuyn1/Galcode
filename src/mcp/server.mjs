@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { killChildTree } from "../proc.mjs";
-import { recorderBrowserStatus } from "../recorder/browser.mjs";
+import { recorderBrowserStatus, resolveRecorderBrowserUrl } from "../recorder/browser.mjs";
 import { probeCubismCoreGeneration } from "../live2d-compat.mjs";
 import { resolveLive2DFigure, summarizeDirecting } from "../live2d-directing.mjs";
 import { buildStoryTiming } from "../story-timing.mjs";
@@ -334,7 +334,7 @@ const WORKFLOW_GUARDRAILS = [
   "Operational rules — read before running any preview/record job:",
   "1. NEVER edit engine, vendor/, or src/ files. If the toolchain misbehaves, report the exact error to the user and stop. Do not patch, do not work around silently.",
   "2. Before any long recording, validate the pipeline with a short one first (galcode_render_video with duration=10~15). Only record the full story after the short one looks right.",
-  "3. Never overwrite a final.mp4 the user may not have seen: record to a new file (final-v2.mp4, …) or ask first. A cancelled record destroys the target file.",
+  "3. Use a fresh output name (final-v2.mp4, …) if the user has not asked to overwrite the previous video.",
   "4. galcode_render_video: leave mode unset (deterministic is the default and the only smooth one). Do not pass mode=realtime unless the user explicitly asks for a quick rough preview. If a deterministic run dies with 'Target closed', the recorder retries sandboxless on its own — never switch to realtime because of that error.",
   "5. Browser download/probe failures self-heal (integrity re-download, sandboxless fallback). If it still fails after that, report; never hand-tune launch flags or loop retries.",
   "6. Do not declare a platform/API 'removed' or 'unsupported' from one local failure. Check the runtime-status resource or ask the user.",
@@ -594,7 +594,7 @@ function toolDefinitions() {
     },
     {
       name: "galcode_render_video",
-      description: "Record a compiled Galcode project to an mp4 video as a tracked background job (chrome-headless-shell + ffmpeg, BGM post-mix included). Returns immediately; poll with galcode_job_status and read logs with galcode_read_log.",
+      description: "Record a compiled Galcode project to an mp4 video as a tracked background job using Chromium and ffmpeg, with BGM post-mixing. Returns immediately; poll with galcode_job_status and read logs with galcode_read_log.",
       inputSchema: {
         type: "object",
         required: ["projectDir"],
@@ -602,10 +602,11 @@ function toolDefinitions() {
           projectDir: { type: "string", description: "Compiled project directory under the project root." },
           videoOut: { type: "string", description: "Output mp4 path under the project root. Defaults to <projectDir>/final.mp4." },
           duration: { type: "number", description: "Recording duration in seconds. Defaults to the compiled story timeline." },
-          fps: { type: "number", description: "Target frames per second. Defaults to 30." },
+          fps: { type: "number", description: "Target frames per second. Defaults to 24 with a connected Chrome browser, otherwise 60." },
           width: { type: "number", description: "Video width. Defaults to 1280." },
           height: { type: "number", description: "Video height. Defaults to 720." },
-          mode: { type: "string", enum: ["realtime", "deterministic"], description: "Capture mode. deterministic (default, recommended) drives HeadlessExperimental.beginFrame on a virtual frame clock — smooth output regardless of host load. realtime paces CDP screencast frames on the wall clock and WILL stutter under load; use only for quick previews." },
+          mode: { type: "string", enum: ["realtime", "deterministic"], description: "Capture mode. deterministic (default, recommended) advances a virtual frame clock. realtime captures on the wall clock and can stutter under load." },
+          browserUrl: { type: "string", description: "Connect to a local Chrome DevTools endpoint such as http://127.0.0.1:9222 for native Android Chrome over adb. Defaults to GALCODE_RECORD_BROWSER_URL when configured." },
           noBgm: { type: "boolean", description: "Skip the BGM post-mix step." }
         }
       }
@@ -943,6 +944,10 @@ export async function renderVideoTool(args) {
   const videoOut = args.videoOut
     ? resolveInsideRoot(args.videoOut)
     : path.join(projectDir, "final.mp4");
+  const browserUrl = resolveRecorderBrowserUrl(args);
+  const previousOutput = await fs.stat(videoOut).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
 
   const jobId = `record-${timestampSlug()}-${randomUUID().slice(0, 8)}`;
   const logPath = path.join(JOB_DIR, `${jobId}.log`);
@@ -955,6 +960,7 @@ export async function renderVideoTool(args) {
   if (args.width) commandArgs.push("--width", String(args.width));
   if (args.height) commandArgs.push("--height", String(args.height));
   if (mode) commandArgs.push("--mode", mode);
+  if (browserUrl) commandArgs.push("--browser-url", browserUrl);
   if (args.noBgm) commandArgs.push("--no-bgm");
 
   const job = {
@@ -986,7 +992,8 @@ export async function renderVideoTool(args) {
   child.on("exit", async (code, signal) => {
     runningJobs.delete(jobId);
     await log.close().catch(() => {});
-    const produced = fssync.existsSync(videoOut) && fssync.statSync(videoOut).size > 0;
+    const output = fssync.statSync(videoOut, { throwIfNoEntry: false });
+    const produced = Boolean(output?.size && (output.ino !== previousOutput?.ino || output.mtimeMs !== previousOutput?.mtimeMs || output.size !== previousOutput?.size));
     await writeJson(jobPath, {
       ...job,
       pid: child.pid,

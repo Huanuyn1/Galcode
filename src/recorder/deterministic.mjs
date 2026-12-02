@@ -8,9 +8,12 @@ import {
   startVirtualAutoAdvance,
   readVirtualClock,
   setVirtualClockScale,
-  probePageCubismCore
+  probePageCubismCore,
+  assertWebGLStage,
+  watchWebGLStage
 } from "./webgal-page.mjs";
 import { live2dCoreMismatchWarning } from "../live2d-compat.mjs";
+import { createRecorderPage } from "./browser.mjs";
 
 // Deterministic mode (experimental, --deterministic): chrome-headless-shell is
 // launched with --enable-begin-frame-control et al., so the compositor only
@@ -50,7 +53,7 @@ export async function recordDeterministic({
   log = () => {}
 } = {}) {
   const frameMs = 1000 / fps;
-  const page = await browser.newPage();
+  const page = await createRecorderPage(browser);
   await page.setViewport({ width, height, deviceScaleFactor: 1 });
   const session = await page.createCDPSession();
 
@@ -184,6 +187,7 @@ export async function recordDeterministic({
       await pump(settleFrames);
     }
 
+    await watchWebGLStage(page);
     const totalFrames = Math.max(1, Math.round(durationSec * fps));
     const encoder = startMjpegEncoder({ ffmpeg, out, fps, crf, log });
     let frames = 0;
@@ -198,6 +202,7 @@ export async function recordDeterministic({
       while (frames < totalFrames && !shouldStop() && !stoppedOnTitle && guard > 0) {
         guard -= 1;
         const result = await pumpFrame(true);
+        if (frames % Math.max(1, Math.round(fps)) === 0) await assertWebGLStage(page);
         if (result?.screenshotData) {
           lastBuffer = Buffer.from(result.screenshotData, "base64");
         } else if (lastBuffer) {
@@ -219,6 +224,7 @@ export async function recordDeterministic({
           }
         }
       }
+      await assertWebGLStage(page);
     } catch (error) {
       abortEncoder(encoder);
       throw error;

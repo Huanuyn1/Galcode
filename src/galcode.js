@@ -471,12 +471,15 @@ AI environment:
 Recording:
   galcode record <projectDir> [--out final.mp4] [--duration 180] [--fps 30]
                  [--width 1280] [--height 720] [--url http://localhost:3000]
+                 [--browser-url http://127.0.0.1:9222]
                  [--mode realtime|deterministic] [--deterministic] [--no-bgm]
-  galcode browser status|probe
-                 Inspect the pinned recorder browser; "probe" runs a live
-                 capability check (beginFrame), ignoring the cached result.
+  galcode browser status|probe [--browser-url http://127.0.0.1:9222]
+                 Probe beginFrame in the pinned browser or test WebGL drawing
+                 and frame capture in a connected Chrome browser.
   Requires ffmpeg. Records the WebGAL preview with a pinned chrome-headless-shell
   (downloaded into .galcode/browser on first use, never at npm install time).
+  --browser-url (or GALCODE_RECORD_BROWSER_URL) uses Chrome via local DevTools.
+  This supports Android Chrome over adb on the same device (24 fps by default).
   If no --url is provided, Galcode auto-starts the local WebGAL preview and
   records that page. --duration defaults to the compiled story timeline; add
   --record to make/yolo flows to record right after compiling. BGM from
@@ -1270,14 +1273,29 @@ async function recordCommand(flags, positionals) {
 // deterministic recording misbehaves (e.g. beginFrame traps).
 async function browserCommand(flags, positionals) {
   const sub = positionals[0] || "status";
-  const { recorderCacheDir, recorderBrowserStatus, checkInstallIntegrity, probeBrowserCapabilities } = await import("./recorder/browser.mjs");
+  const {
+    recorderCacheDir, recorderBrowserStatus, checkInstallIntegrity, probeBrowserCapabilities,
+    resolveRecorderBrowserUrl, connectRecorderBrowser, probeRecorderRaster
+  } = await import("./recorder/browser.mjs");
+  if (sub !== "probe" && sub !== "status") throw new Error(`Unknown browser subcommand: ${sub} (use "status" or "probe")`);
+  const browserUrl = resolveRecorderBrowserUrl(flags);
+  if (browserUrl) {
+    const browser = await connectRecorderBrowser(browserUrl);
+    try {
+      const version = await browser.version();
+      const renderer = sub === "probe" ? await probeRecorderRaster(browser) : undefined;
+      console.log(JSON.stringify({ ok: true, version, renderer }, null, 2));
+    } finally {
+      await browser.disconnect();
+    }
+    return;
+  }
   const cacheDir = flags.browserCacheDir ? path.resolve(flags.browserCacheDir) : recorderCacheDir();
   if (sub === "status") {
     const status = await recorderBrowserStatus(cacheDir);
     console.log(status.detail);
     return;
   }
-  if (sub !== "probe") throw new Error(`Unknown browser subcommand: ${sub} (use "status" or "probe")`);
   const manifestPath = path.join(cacheDir, "manifest.json");
   const manifest = fssync.existsSync(manifestPath) ? JSON.parse(await fs.readFile(manifestPath, "utf8")) : null;
   const integrity = await checkInstallIntegrity(cacheDir, manifest);

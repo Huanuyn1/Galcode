@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import fssync from "node:fs";
 import path from "node:path";
 import { killChildTree } from "../proc.mjs";
-import { ensureRecorderBrowser, launchRecorderBrowser, closeBrowserTree, markRecorderQuirks } from "./browser.mjs";
+import { ensureRecorderBrowser, launchRecorderBrowser, closeBrowserTree, markRecorderQuirks, resolveRecorderBrowserUrl, connectRecorderBrowser, probeRecorderRaster } from "./browser.mjs";
 import { assertFfmpegAvailable } from "./ffmpeg.mjs";
 import { recordRealtime } from "./realtime.mjs";
 import { recordDeterministic } from "./deterministic.mjs";
@@ -72,7 +72,8 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
   const out = path.resolve(flags.videoOut || path.join(projectDir, "final.mp4"));
   const width = Number(flags.width || 1280);
   const height = Number(flags.height || 720);
-  const fps = Number(flags.fps || 60);
+  const browserUrl = resolveRecorderBrowserUrl(flags);
+  const fps = Number(flags.fps || (browserUrl ? 24 : 60));
   const mode = resolveRecordMode(flags);
   const ffmpegCommand = String(flags.ffmpeg || "ffmpeg");
 
@@ -84,6 +85,7 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
   // CLI process alive and holds the port.
   let autoServer = null;
   let browser = null;
+  let tempDir = null;
   let timedOut = false;
   const timeoutMs = recordTimeoutMs(durationSec, flags);
   const timeoutTimer = setTimeout(() => {
@@ -98,7 +100,6 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
-  let stats = null;
   try {
     let url = flags.url || "";
     const previewStarted = Date.now();
@@ -111,10 +112,12 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
 
     const browserSetupStarted = Date.now();
     const ensureBrowser = deps.ensureBrowser || ensureRecorderBrowser;
-    const { executablePath, needsNoSandbox, deterministicDriver } = await ensureBrowser({ cacheDir: flags.browserCacheDir ? path.resolve(flags.browserCacheDir) : undefined, log });
+    const { executablePath, needsNoSandbox, deterministicDriver } = browserUrl ? {} :
+      await ensureBrowser({ cacheDir: flags.browserCacheDir ? path.resolve(flags.browserCacheDir) : undefined, log });
     profile("browser-ready", browserSetupStarted);
     await fs.mkdir(path.dirname(out), { recursive: true });
-    await fs.rm(out, { force: true });
+    tempDir = await fs.mkdtemp(path.join(path.dirname(out), ".galcode-record-"));
+    const recording = path.join(tempDir, path.basename(out));
 
     // moc3 v5 (Cubism 5 / chara pack) needs a matching core; the recorder
     // probes the page authoritatively and warns when the runtime is too old.
@@ -124,7 +127,7 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
     const launch = deps.launchBrowser || launchRecorderBrowser;
     const recorderArgs = {
       url,
-      out,
+      out: recording,
       width,
       height,
       fps,
@@ -138,6 +141,7 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
       noAutoplay: Boolean(flags.noAutoplay),
       stopOnTitle: Boolean(flags.stopOnTitle),
       requiredMocVersion: mocScan.maxVersion || 0,
+      connectedBrowser: Boolean(browserUrl),
       shouldStop: () => timedOut,
       log
     };
@@ -148,13 +152,21 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
     // e.g. macOS 26 arm64 — the trap is inside the beginFrame handler itself,
     // and --no-sandbox does NOT help there). Crash-pattern errors walk the
     // ladder: beginFrame → beginFrame+noSandbox → vt-policy.
-    let driver = mode === "deterministic" ? (deterministicDriver || "beginFrame") : "realtime";
+    let driver = mode === "deterministic" ? (browserUrl ? "vt-policy" : deterministicDriver || "beginFrame") : "realtime";
     let noSandbox = Boolean(needsNoSandbox);
+    let stats;
     for (;;) {
       try {
+        await fs.rm(recording, { force: true });
         const vt = driver === "vt-policy";
         const driverStarted = Date.now();
-        browser = await launch({ executablePath, mode: vt ? "realtime" : mode, width, height, noSandbox });
+        if (browserUrl) {
+          browser = await (deps.connectBrowser || connectRecorderBrowser)(browserUrl);
+          const renderer = await (deps.probeRaster || probeRecorderRaster)(browser);
+          log(`Chrome WebGL capture verified: ${renderer}`);
+        } else {
+          browser = await launch({ executablePath, mode: vt ? "realtime" : mode, width, height, noSandbox });
+        }
         profile(`browser-launch:${driver}`, driverStarted);
         const record = vt
           ? (deps.recordVtPolicy || recordVtPolicy)
@@ -163,7 +175,7 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
             : (deps.recordRealtime || recordRealtime);
         stats = await record({ browser, ...recorderArgs });
         profile(`driver-total:${driver}`, driverStarted);
-        if (vt || (noSandbox && !needsNoSandbox)) {
+        if (!browserUrl && (vt || (noSandbox && !needsNoSandbox))) {
           await markRecorderQuirks(flags.browserCacheDir ? path.resolve(flags.browserCacheDir) : undefined, {
             needsNoSandbox: noSandbox || undefined,
             deterministicDriver: vt ? "vt-policy" : undefined
@@ -171,7 +183,7 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
         }
         break;
       } catch (error) {
-        if (!isCrash(error)) throw error;
+        if (browserUrl || !isCrash(error)) throw error;
         await closeBrowserTree(browser);
         browser = null;
         if (!noSandbox) {
@@ -185,30 +197,34 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
         }
       }
     }
+
+    clearTimeout(timeoutTimer);
+    const outStat = fssync.statSync(recording, { throwIfNoEntry: false });
+    if (!outStat || outStat.size === 0) throw new Error(`Recording produced no output: ${out}`);
+
+    const mix = await mixBgm(projectDir, recording, {
+      ffmpeg: ffmpegCommand,
+      noBgm: flags.noBgm,
+      log,
+      warn: (line) => console.warn(line)
+    });
+    await fs.rename(recording, out);
+    log(`Recorded ${out} (${outStat.size} bytes${mix.mixed ? `, BGM mixed: ${mix.tracks} track(s)` : ""})`);
+    if (timedOut) log("Note: recording stopped early (timeout/signal); the output is a valid partial recording.");
+    return { out, durationSec, mode, ...stats, bgm: mix };
   } finally {
     const cleanupStarted = Date.now();
     clearTimeout(timeoutTimer);
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
-    await closeBrowserTree(browser);
+    if (browserUrl) {
+      if (browser) await browser.disconnect();
+    } else {
+      await closeBrowserTree(browser);
+    }
     if (autoServer?.child) killChildTree(autoServer.child);
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
     profile("cleanup", cleanupStarted);
+    profile("total", recordStarted);
   }
-
-  const outStat = fssync.statSync(out, { throwIfNoEntry: false });
-  if (!outStat || outStat.size === 0) {
-    throw new Error(`Recording produced no output: ${out}`);
-  }
-
-  const mix = await mixBgm(projectDir, out, {
-    ffmpeg: ffmpegCommand,
-    noBgm: flags.noBgm,
-    log,
-    warn: (line) => console.warn(line)
-  });
-
-  profile("total", recordStarted);
-  log(`Recorded ${out} (${outStat.size} bytes${mix.mixed ? `, BGM mixed: ${mix.tracks} track(s)` : ""})`);
-  if (timedOut) log("Note: recording stopped early (timeout/signal); the output is a valid partial recording.");
-  return { out, durationSec, mode, ...stats, bgm: mix };
 }

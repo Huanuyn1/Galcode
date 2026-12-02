@@ -4,10 +4,15 @@ import {
   bodyText,
   isTitleVisible,
   clickElementByText,
+  dismissTitleOverlays,
+  clickTitleStartInPage,
   setVirtualClockScale,
-  probePageCubismCore
+  probePageCubismCore,
+  assertWebGLStage,
+  watchWebGLStage
 } from "./webgal-page.mjs";
 import { live2dCoreMismatchWarning } from "../live2d-compat.mjs";
+import { createRecorderPage } from "./browser.mjs";
 
 // Deterministic recording via an externally-pumped in-page clock — the
 // fallback driver for hosts where HeadlessExperimental.beginFrame traps the
@@ -37,6 +42,9 @@ export async function installExternalFrameClock(page, frameMs) {
   await page.evaluateOnNewDocument((frameMs) => {
     const realPerformanceNow = performance.now.bind(performance);
     const realDateNow = Date.now.bind(Date);
+    const realRaf = window.requestAnimationFrame.bind(window);
+    const realSetTimeout = window.setTimeout.bind(window);
+    const realClearTimeout = window.clearTimeout.bind(window);
     const perfBase = realPerformanceNow();
     const dateBase = realDateNow();
 
@@ -75,7 +83,7 @@ export async function installExternalFrameClock(page, frameMs) {
     window.clearTimeout = (id) => timers.delete(id);
     window.clearInterval = (id) => timers.delete(id);
 
-    window.__galcodeTickFrame = () => {
+    window.__galcodeTickFrame = (waitForPaint) => {
       virtualMs += frameMs * clockScale;
       const stamp = perfBase + virtualMs;
       if (clockScale > 0) {
@@ -103,6 +111,16 @@ export async function installExternalFrameClock(page, frameMs) {
         } catch (error) {
           console.error("[galcode external clock] rAF callback failed:", error);
         }
+      }
+      if (waitForPaint) {
+        // Let Chromium commit this frame without advancing the story clock.
+        return new Promise((resolve, reject) => {
+          const timeout = realSetTimeout(() => reject(new Error("Chrome stopped painting. Keep the recording tab visible and the display awake.")), 3000);
+          realRaf(() => realRaf(() => {
+            realClearTimeout(timeout);
+            resolve();
+          }));
+        });
       }
     };
   }, frameMs);
@@ -201,14 +219,14 @@ export async function recordVtPolicy({
   autoAdvanceIntervalMs = 4000,
   requiredMocVersion = 0,
   stopOnTitle = false,
+  connectedBrowser = false,
   shouldStop = () => false,
   log = () => {}
 } = {}) {
   const recordStarted = Date.now();
   const frameMs = 1000 / fps;
-  const page = await browser.newPage();
-  await page.setViewport({ width, height, deviceScaleFactor: 1 });
-  const session = await page.createCDPSession();
+  const page = await createRecorderPage(browser);
+  let session;
   const profile = { tickMs: 0, captureMs: 0, decodeMs: 0, writeMs: 0 };
   let screencast = null;
 
@@ -217,7 +235,7 @@ export async function recordVtPolicy({
     try {
       const before = screencast?.delivered || 0;
       const tickStarted = performance.now();
-      await page.evaluate(() => window.__galcodeTickFrame());
+      await page.evaluate((paint) => window.__galcodeTickFrame(paint), connectedBrowser && screenshot);
       profile.tickMs += performance.now() - tickStarted;
       if (!screenshot) return null;
       const captureStarted = performance.now();
@@ -260,6 +278,9 @@ export async function recordVtPolicy({
   };
 
   try {
+    if (connectedBrowser) await page.bringToFront();
+    await page.setViewport({ width, height, deviceScaleFactor: 1 });
+    session = await page.createCDPSession();
     await installLanguagePreset(page);
     await installExternalFrameClock(page, frameMs);
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
@@ -280,11 +301,15 @@ export async function recordVtPolicy({
     );
     if (await isTitleVisible(page)) {
       await pump(Math.round(fps / 2));
-      await page.keyboard.press("Space").catch(() => {});
-      await pump(Math.max(2, Math.round(fps / 5)));
-      if (!(await clickElementByText(page, START_CLICK_PATTERN))) await clickAt(width * 0.095, height * 0.26);
-      await pump(Math.max(2, Math.round(fps / 5)));
-      if (await isTitleVisible(page)) await clickAt(width * 0.095, height * 0.26);
+      for (let attempt = 0; attempt < 3 && await isTitleVisible(page); attempt += 1) {
+        await dismissTitleOverlays(page);
+        if (!(await clickTitleStartInPage(page)) && !(await clickElementByText(page, START_CLICK_PATTERN))) {
+          await clickAt(width * 0.095, height * 0.26);
+        }
+        await pump(Math.max(2, Math.round(fps / 5)));
+      }
+      if (await isTitleVisible(page)) throw new Error("Could not enter the WebGAL story from the title screen.");
+      log("external-clock: entered the WebGAL story");
     }
 
     await pumpUntil(() => isVisible(CANVAS_SELECTOR), fps * 45, "stage canvas");
@@ -329,7 +354,10 @@ export async function recordVtPolicy({
       await pump(settleFrames);
     }
 
-    if (process.env.GALCODE_VT_CAPTURE !== "screenshot") {
+    await watchWebGLStage(page);
+    if (connectedBrowser || process.env.GALCODE_VT_CAPTURE === "screenshot") {
+      log("external-clock: using synchronized screenshots");
+    } else {
       screencast = await startScreencastCapture(session, { width, height, quality: jpegQuality, frameMs });
       log("external-clock: using screencast frame delivery");
     }
@@ -341,6 +369,7 @@ export async function recordVtPolicy({
     try {
       while (frames < totalFrames && !shouldStop() && !stoppedOnTitle) {
         const data = await pumpFrame(true);
+        if (frames % Math.max(1, Math.round(fps)) === 0) await assertWebGLStage(page);
         if (!data) throw new Error("external-clock: Page.captureScreenshot returned no data");
         const decodeStarted = performance.now();
         const buffer = Buffer.from(data, "base64");
@@ -349,6 +378,9 @@ export async function recordVtPolicy({
         await writeFrame(encoder, buffer);
         profile.writeMs += performance.now() - writeStarted;
         frames += 1;
+        if (frames === 1 || frames % Math.max(1, Math.round(fps * 10)) === 0) {
+          log(`external-clock: wrote frame ${frames}/${totalFrames}`);
+        }
 
         if (stopOnTitle && frames % Math.max(1, Math.round(fps)) === 0 && frames * frameMs > 10000) {
           if (await isTitleVisible(page)) {
@@ -357,6 +389,7 @@ export async function recordVtPolicy({
           }
         }
       }
+      await assertWebGLStage(page);
     } catch (error) {
       abortEncoder(encoder);
       throw error;
