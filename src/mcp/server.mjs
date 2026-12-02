@@ -1269,24 +1269,106 @@ async function ensureManifest(args = {}) {
   return JSON.parse(await fs.readFile(manifestPath, "utf8"));
 }
 
+// 素材根：figure/ 下真正该被索引的目录。外部素材库（figure/mygoxmujica_archive 等）
+// 是动辄十几万文件的完整归档，其中绝大部分是动作/表情/部件碎片，索引一次要跑四分多
+// 钟、写出 120MB 以上的清单，而 App 侧只消费 background/figure/bgm/live2d 四类。
+// 所以默认只扫具名子目录。
+const DEFAULT_INDEX_SUBDIRS = ["chara", "背景", "tachie", "bgm"];
+
+// 本次索引实际会扫到的根（用于判断旧清单是否还新鲜）。没有一个具名子目录存在时
+// 退回整个素材目录，和索引命令的行为保持一致。
+function indexRootsFor(assetsDir) {
+  const roots = DEFAULT_INDEX_SUBDIRS.map((sub) => path.join(assetsDir, sub))
+    .filter((dir) => fssync.existsSync(dir));
+  return roots.length > 0 ? roots : [assetsDir];
+}
+
 async function ensureManifestPath(args = {}) {
   if (args.manifestPath) {
     const manifestPath = resolveInsideRoot(args.manifestPath);
     if (!fssync.existsSync(manifestPath)) throw new Error(`Manifest not found: ${manifestPath}`);
     return manifestPath;
   }
-  if (fssync.existsSync(DEFAULT_MANIFEST)) return DEFAULT_MANIFEST;
+  // 旧清单能不能复用，取决于它是否已经覆盖当前素材现状。以前这里是
+  // `if (existsSync(DEFAULT_MANIFEST)) return`，于是用户新放进 figure/chara 的模型
+  // 永远扫不到，App 会一直报「Live2D 数量 0」。现在要求清单不早于素材根的最新
+  // mtime 才复用，否则重新索引。
   const assetsDir = args.assetsDir ? resolveInsideRoot(args.assetsDir) : path.join(ROOT_DIR, "figure");
   if (!fssync.existsSync(assetsDir)) {
     await writeJson(DEFAULT_MANIFEST, emptyManifest());
     return DEFAULT_MANIFEST;
   }
+  const roots = indexRootsFor(assetsDir);
+  if (fssync.existsSync(DEFAULT_MANIFEST) && (await manifestCoversRoots(DEFAULT_MANIFEST, assetsDir, roots))) {
+    return DEFAULT_MANIFEST;
+  }
   await ensureDir(path.dirname(DEFAULT_MANIFEST));
-  const result = await runGalcode(["index", "--assets", assetsDir, "--out", DEFAULT_MANIFEST], { timeoutMs: 5 * 60 * 1000 });
+  const result = await runGalcode(
+    ["index", "--assets", assetsDir, "--only", DEFAULT_INDEX_SUBDIRS.join(","), "--out", DEFAULT_MANIFEST],
+    { timeoutMs: 15 * 60 * 1000 }
+  );
   if (result.code !== 0) {
     throw new Error(`Failed to index assets: ${result.stderr || result.stdout}`);
   }
   return DEFAULT_MANIFEST;
+}
+
+// 清单是否仍然反映素材现状：扫过的根与第一层裁剪范围必须和本轮一致，且
+// generatedAt 不早于这些根的最新 mtime。任一不满足就判为过期、重新索引。
+async function manifestCoversRoots(manifestPath, assetsDir, roots) {
+  let manifest;
+  try {
+    manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+  } catch {
+    return false;
+  }
+  const resolvedAssets = path.resolve(assetsDir);
+  const indexed = (manifest.roots || []).map((root) => path.resolve(root));
+  const indexedOnly = (manifest.only || []).slice().sort().join(",");
+  const wantedOnly = DEFAULT_INDEX_SUBDIRS.slice().sort().join(",");
+  // 整目录索引（旧写法、或 figure/ 下没有任何具名子目录）覆盖一切；否则要求
+  // 逐个根都在，且裁剪范围相同——换了范围就是另一份清单，不能拿来充数。
+  const coversAll = indexed.length === 1 && indexed[0] === resolvedAssets;
+  if (!coversAll) {
+    if (!roots.every((root) => indexed.includes(path.resolve(root)))) return false;
+  }
+  // 裁剪范围必须一致：整目录索引（only 为 null）是超集，可以复用；只要清单记录过
+  // 裁剪范围，就必须与当前想要的范围完全相同，否则那是另一份清单，拿来充数会让
+  // 被裁掉的那几类素材凭空消失。
+  if (manifest.only && indexedOnly !== wantedOnly) return false;
+  const generatedAt = Date.parse(manifest.generatedAt || "");
+  if (!Number.isFinite(generatedAt)) return false;
+  for (const root of roots) {
+    const latest = await newestMtimeMs(root, 0, 3);
+    if (latest > generatedAt + 1000) return false;
+  }
+  return true;
+}
+
+// 只看目录树的上层：往素材包里塞一个新角色会改到 chara/<角色名> 这一层，
+// 而模型内部的贴图/动作微调不该每次都触发全量重扫。depth 控制看几层。
+async function newestMtimeMs(target, depth = 0, maxDepth = 3) {
+  let newest = 0;
+  let stat;
+  try {
+    stat = await fs.stat(target);
+  } catch {
+    return newest;
+  }
+  newest = stat.mtimeMs;
+  if (depth >= maxDepth || !stat.isDirectory()) return newest;
+  let entries;
+  try {
+    entries = await fs.readdir(target, { withFileTypes: true });
+  } catch {
+    return newest;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const childNewest = await newestMtimeMs(path.join(target, entry.name), depth + 1, maxDepth);
+    if (childNewest > newest) newest = childNewest;
+  }
+  return newest;
 }
 
 async function assetSummary() {
