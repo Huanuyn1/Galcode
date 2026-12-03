@@ -21,6 +21,15 @@
 
 - README 新增 aarch64 宿主说明：Chrome for Testing 的 `linux-arm64` 构建开箱可用，国内镜像指 `https://cdn.npmmirror.com/binaries/chrome-for-testing`（注意没有 `-public` 后缀），ARM Linux 需 `libnss3 libnspr4`。
 
+### 录制（软件渲染后端与像素密度）
+
+- 无 GPU 主机不再录出白屏：aarch64 + proot 上 `chrome-headless-shell` 自带的 SwiftShader 会在第一次 `drawArrays` 时杀掉 GPU 进程，`#pixiCanvas` 进入 context lost 后画成不透明白色、盖住 WebGAL 的 `#ebg` 背景层，而成片「看起来成功」。`probeWebGLCapability()` 现在真的光栅化一个 128×128 三角形并 `readPixels` 回读，探针失败时自动改用系统 Mesa（llvmpipe，`--use-angle=gl-egl` + `GALLIVM_PERF=nopt` + `--disable-gpu-compositing`），并把 `gpuBackend: "mesa"` 记进 manifest 供下次直接复用。既无可用 SwiftShader 又无 Mesa 时**明确报错停止**，而不是产出一段全白 mp4。`PROBE_VERSION = 2` 让旧 manifest 里不可信的 `probeOk: true` 原地重探一次（不重新下载 274 MB）。
+- 偶发丢上下文自动重试：llvmpipe 上录制头几帧偶尔丢 WebGL 上下文，`recordProject` 在 `!browserUrl` 且错误匹配 `/lost its WebGL context/i` 时关掉浏览器、删掉半成品、从第 0 帧重录，最多 3 次；每次尝试开头都会清空输出，因此不可能把两次录制拼在一起。
+- 修复 `--resolution` 之前从未生效：`window.__PIXI_APP__` 的赋值早于 `evaluateOnNewDocument` 注入的 trap，setter 一次都没被调用，`renderer.resolution` 恒为 1。改为修补 `PIXI.Renderer.prototype.resize`，并在 `resize` 之后显式把 `view.style.width/height` 钉回逻辑尺寸——WebGAL 的 `PIXI.Application` 没有开 `autoDensity`，只降 `resolution` 会让画面缩到左上角四分之一、其余黑边。默认 `resolution = 0.5`（四分之一像素，构图不变），`--resolution 1` 恢复原生。
+- 新增 `GALCODE_MESA_EXTRA_ARGS` 环境变量，用于向 Mesa 后端透传额外的 Chrome 参数。
+- `galcode browser probe` 尊重安装时已选定的后端（读 manifest 的 `gpuBackend`），不再在 Mesa 可用的主机上用默认 SwiftShader 误判失败。
+- 文档：README 新增「软件渲染后端」「软件渲染下的录制速度与帧均匀性」两节；`docs/录制工具变更说明.md` 记录改动理由、影响面与验证数据（21 files / 154 passed 1 skipped、120 帧 62.97s、480 帧帧间隔全 41.7ms）。
+
 ## [1.1.0] — 2026-10-27
 
 ### DSH 与创作编排

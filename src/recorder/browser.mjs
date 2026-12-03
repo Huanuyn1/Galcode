@@ -162,12 +162,14 @@ export function mesaBackendAvailable(platform = process.platform) {
 // `--use-angle=gl` needs GLX and therefore DISPLAY. `--disable-gpu-compositing`
 // keeps the final composite on the CPU: llvmpipe loses the context during the
 // compositor pass even when page-level GL calls succeed.
-export function mesaBackendArgs() {
+export function mesaBackendArgs(env = process.env) {
+  const extra = String(env.GALCODE_MESA_EXTRA_ARGS || "").split(/\s+/).filter(Boolean);
   return [
     "--use-gl=angle",
     "--use-angle=gl-egl",
     "--ignore-gpu-blocklist",
-    "--disable-gpu-compositing"
+    "--disable-gpu-compositing",
+    ...extra
   ];
 }
 

@@ -142,10 +142,25 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
       stopOnTitle: Boolean(flags.stopOnTitle),
       requiredMocVersion: mocScan.maxVersion || 0,
       connectedBrowser: Boolean(browserUrl),
+      // Software rasterizers (SwiftShader, llvmpipe) are fill-rate bound, so
+      // the 2560x1440 stage is the single biggest per-frame cost. WebGAL lays
+      // the stage out logically and scales `#app` with CSS, so lowering the
+      // renderer's pixel density keeps the composition identical. 0.5 = a
+      // quarter of the pixels; --resolution overrides it (1 restores native).
+      resolution: flags.resolution !== undefined ? Number(flags.resolution) : 0.5,
       shouldStop: () => timedOut,
       log
     };
     const isCrash = (error) => /Target closed|Session closed|Target crashed|Connection closed/i.test(String(error?.message || error));
+    // On llvmpipe the WebGL context sporadically dies early in a take (the GPU
+    // process is being hammered while the stage warms up). It is not a slow
+    // corruption: the same take re-runs cleanly, so the only recovery is to
+    // start over from a fresh browser. That is safe because every attempt
+    // deletes the partial output at the top of this loop and re-records from
+    // frame 0 — a retry can never stitch two different runs together.
+    const isContextLoss = (error) => /lost its WebGL context/i.test(String(error?.message || error));
+    const CONTEXT_LOSS_RETRIES = 3;
+    let contextLossRetries = 0;
 
     // deterministic has two drivers: beginFrame (default; proven smooth) and
     // vt-policy (fallback for hosts where beginFrame traps the browser process,
@@ -183,6 +198,13 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
         }
         break;
       } catch (error) {
+        if (!browserUrl && isContextLoss(error) && contextLossRetries < CONTEXT_LOSS_RETRIES) {
+          contextLossRetries += 1;
+          await closeBrowserTree(browser);
+          browser = null;
+          log(`The stage lost its WebGL context; restarting the browser and re-recording from frame 0 (attempt ${contextLossRetries}/${CONTEXT_LOSS_RETRIES})…`);
+          continue;
+        }
         if (browserUrl || !isCrash(error)) throw error;
         await closeBrowserTree(browser);
         browser = null;

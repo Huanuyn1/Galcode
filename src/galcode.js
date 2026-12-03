@@ -1301,6 +1301,14 @@ async function browserCommand(flags, positionals) {
   const integrity = await checkInstallIntegrity(cacheDir, manifest);
   if (!integrity.ok) throw new Error(`Recorder browser not intact (${integrity.reason}); run \`galcode record\` once to install/repair it.`);
   console.log(`Probing ${integrity.executablePath} …`);
+  // Honour the backend this install settled on. Without this, a host that
+  // records fine on Mesa still reports a failed probe here, because the probe
+  // would launch with the default SwiftShader backend.
+  const { setGpuPreference, currentGpuPreference, mesaBackendAvailable } = await import("./recorder/browser.mjs");
+  const remembered = manifest?.gpuBackend;
+  if (remembered && !process.env.GALCODE_GPU && currentGpuPreference() === "auto" && (remembered !== "mesa" || mesaBackendAvailable())) {
+    setGpuPreference(remembered);
+  }
   const result = await probeBrowserCapabilities(integrity.executablePath);
   console.log(JSON.stringify({ ok: result.ok, noSandbox: result.noSandbox ?? false, error: result.error || null }, null, 2));
   if (!result.ok) process.exitCode = 1;
