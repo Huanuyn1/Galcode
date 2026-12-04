@@ -10,6 +10,7 @@ const TITLE_SELECTOR = ".Title_button, [class*=\"Title_button\"]";
 const CANVAS_SELECTOR = "#pixiCanvas, canvas";
 const LANGUAGE_CLICK_PATTERN = /简体中文|简体|中文|Chinese|CHS|日本語|English/i;
 const START_CLICK_PATTERN = /开始游戏|初めから|はじめから|新游戏|继续游戏|続きから|COMMENCER|CONTINUER|开始|继续|START|CONTINUE/i;
+const START_LABEL_PATTERN = /^(开始游戏|新游戏|开始|初めから|はじめから|COMMENCER|NEW GAME|START( GAME)?)$/i;
 // A game theme (game/template/**/*.scss) routes styling through emotion and
 // the Title_button class gets hashed away, so the class selector alone can
 // miss a perfectly normal title screen — fall back to button text.
@@ -53,16 +54,22 @@ export async function isTitleVisible(page) {
   // label text report a 0x0 rect, while the visible row is the emotion-hashed
   // wrapper that HAS children. Match the wrapper by exact text instead, and
   // require a real rect so the invisible text nodes are skipped.
-  return Boolean(await page.evaluate((source, flags) => {
-    const re = new RegExp(`^(?:${source})$`, flags);
+  return Boolean(await page.evaluate((source, flags, startLabel) => {
+    const re = new RegExp(source, flags);
+    const start = new RegExp(startLabel, flags);
+    // MyGO's title labels use three layers of text for their outline effect.
+    // data-content carries the menu label once.
+    if (Array.from(document.querySelectorAll("[data-content]")).some((label) =>
+      start.test(label.dataset.content.trim()) && label.parentElement?.getBoundingClientRect().width > 0
+    )) return true;
     return Array.from(document.querySelectorAll('button,[role="button"],a,div,span'))
       .some((el) => {
         const rect = el.getBoundingClientRect();
         if (rect.width < 120 || rect.height < 24) return false;
-        const text = (el.innerText || el.textContent || "").replace(/\s+/g, "");
+        const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
         return re.test(text);
       });
-  }, TITLE_TEXT_PATTERN.source, TITLE_TEXT_PATTERN.flags).catch(() => false));
+  }, TITLE_TEXT_PATTERN.source, TITLE_TEXT_PATTERN.flags, START_LABEL_PATTERN.source).catch(() => false));
 }
 
 export async function waitForTitleMenu(page, timeoutMs, log = () => {}) {
@@ -123,7 +130,7 @@ export async function clickElementByText(page, pattern) {
 // on those overlays, so the menu button only ever receives hover — the story
 // never starts and the recorder silently captures the title art instead.
 // Hiding the overlays and dispatching the click inside the page fixes it.
-async function dismissTitleOverlays(page) {
+export async function dismissTitleOverlays(page) {
   return await page.evaluate(() => {
     const selectors = [
       ".title-enter__container",
@@ -146,9 +153,17 @@ async function dismissTitleOverlays(page) {
 // click cannot reach it once the overlays are gone either, because the button
 // that owns the click handler is an emotion-hashed wrapper (`.css-6dl7ux`)
 // whose inner text nodes report a 0x0 rect.
-async function clickTitleStartInPage(page) {
-  return await page.evaluate((patternSource, patternFlags) => {
+export async function clickTitleStartInPage(page) {
+  return await page.evaluate((patternSource, patternFlags, startLabel) => {
     const re = new RegExp(patternSource, patternFlags);
+    const start = new RegExp(startLabel, patternFlags);
+    const label = Array.from(document.querySelectorAll("[data-content]")).find((entry) =>
+      start.test(entry.dataset.content.trim()) && entry.parentElement?.getBoundingClientRect().width > 0
+    );
+    if (label) {
+      label.click();
+      return { text: label.dataset.content.trim() };
+    }
     const matches = [];
     for (const element of document.querySelectorAll("button,[role=button],a,div,span")) {
       const text = (element.innerText || element.textContent || "").replace(/\s+/g, "");
@@ -177,7 +192,7 @@ async function clickTitleStartInPage(page) {
       }));
     }
     return { text: target.text.slice(0, 40), x: Math.round(x), y: Math.round(y) };
-  }, START_CLICK_PATTERN.source, START_CLICK_PATTERN.flags).catch(() => null);
+  }, START_CLICK_PATTERN.source, START_CLICK_PATTERN.flags, START_LABEL_PATTERN.source).catch(() => null);
 }
 
 // Cheap one-shot context probe: `ensureWebGLContextReady` polls for up to 20s
@@ -191,6 +206,104 @@ export async function probeWebGLContext(page) {
     if (!gl) return { status: "no-context" };
     return { status: gl.isContextLost() ? "lost" : "live" };
   }).catch((error) => ({ status: "error", error: String(error).slice(0, 120) }));
+}
+
+// Shrink the WebGL backbuffer without touching the layout. WebGAL lays the
+// stage out at a fixed logical size (2560x1440 by default) and `#app` is
+// scaled by CSS (`App.tsx` resize()), so canvas pixel density and composition
+// are independent: `renderer.resolution = 0.5` renders a quarter of the
+// pixels and every sprite still lands on the same logical coordinate.
+//
+// PIXI 6 has `autoDensity: false` by default, so `resolution` only changes the
+// backbuffer; the element's intrinsic size follows it. The canvas is NOT
+// stretched by CSS, so lowering the backbuffer alone would shrink the picture
+// into the top-left quarter of the stage. The display size therefore has to
+// be pinned back to the logical size on every resize, which is what the wrapper
+// below does.
+//
+// `resolution` must be assigned before `resize()` recomputes `view.width` and
+// `view.height`, and WebGAL calls `renderer.resize()` itself right after
+// creating the app, so patching the prototype is the only way to cover both.
+// The poll below stops as soon as the scale sticks; it exists because the app
+// is assigned to `window.__PIXI_APP__` before its screen has a size.
+//
+// Shared by both deterministic drivers (beginFrame and vt-policy): the rAF
+// poll runs on whichever frame clock the driver pumps.
+export async function installRenderResolution(page, resolution) {
+  const value = Number(resolution);
+  if (!Number.isFinite(value) || value <= 0 || value >= 1) return false;
+  await page.evaluateOnNewDocument((scale) => {
+    // PIXI 6 has `autoDensity: false`, so `resolution` only changes the
+    // backbuffer and the element's intrinsic size follows it. The stage is not
+    // CSS-stretched, so the display size has to be pinned back to the logical
+    // size after every resize or the picture collapses into the top-left
+    // quarter. Patch `Renderer.prototype.resize` instead of trapping
+    // `window.__PIXI_APP__`: WebGAL creates the app before any hook can observe
+    // the assignment, and the prototype patch covers every renderer instance.
+    const patchRenderer = () => {
+      const Renderer = window.PIXI?.Renderer;
+      const proto = Renderer?.prototype;
+      if (!proto || typeof proto.resize !== "function") return false;
+      if (proto.__galcodeResolutionPatched === scale) return true;
+      const originalResize = proto.resize;
+      proto.__galcodeResolutionPatched = scale;
+      proto.resize = function (width, height, ...rest) {
+        this.resolution = scale;
+        const result = originalResize.call(this, width, height, ...rest);
+        const view = this.view;
+        if (view?.style) {
+          view.style.width = `${width}px`;
+          view.style.height = `${height}px`;
+        }
+        return result;
+      };
+      return true;
+    };
+    const applyNow = () => {
+      const renderer = window.__PIXI_APP__?.renderer;
+      if (!renderer) return false;
+      const logicalWidth = renderer.screen?.width || 0;
+      const logicalHeight = renderer.screen?.height || 0;
+      if (!logicalWidth || !logicalHeight) return false;
+      if (renderer.resolution === scale) return true;
+      renderer.resize(logicalWidth, logicalHeight);
+      return renderer.resolution === scale;
+    };
+    const tick = () => {
+      patchRenderer();
+      if (applyNow()) return;
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(tick);
+      else setTimeout(tick, 50);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(tick);
+    else setTimeout(tick, 50);
+    window.__galcodeApplyRenderResolution = () => {
+      patchRenderer();
+      return applyNow();
+    };
+  }, value);
+  return true;
+}
+
+export async function watchWebGLStage(page) {
+  await page.evaluate(() => {
+    document.addEventListener("webglcontextlost", (event) => {
+      if (event.target.id === "pixiCanvas") window.__galcodeStageContextLost = true;
+    }, true);
+  });
+  await assertWebGLStage(page);
+}
+
+export async function assertWebGLStage(page) {
+  const lost = await page.evaluate(() => {
+    const canvas = document.getElementById("pixiCanvas");
+    const renderer = window.__PIXI_APP__?.renderer || window.PIXIapp?.currentApp?.renderer;
+    const gl = renderer?.view === canvas ? renderer.gl : null;
+    return window.__galcodeStageContextLost === true || gl?.isContextLost() === true;
+  });
+  if (lost) {
+    throw new Error("The WebGAL stage lost its WebGL context. Recording stopped.");
+  }
 }
 
 // The stage is a `<canvas id="pixiCanvas">` stacked directly above the DOM

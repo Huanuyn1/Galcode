@@ -1,7 +1,8 @@
 import { startMjpegEncoder, writeFrame, finishEncoder, abortEncoder } from "./ffmpeg.mjs";
-import { installLanguagePreset, prepareWebGALPage, isTitleVisible, probePageCubismCore, sleep } from "./webgal-page.mjs";
+import { installLanguagePreset, prepareWebGALPage, isTitleVisible, probePageCubismCore, sleep, assertWebGLStage, watchWebGLStage } from "./webgal-page.mjs";
 import { live2dCoreMismatchWarning } from "../live2d-compat.mjs";
 import { runPacedCapture } from "./pacing.mjs";
+import { createRecorderPage } from "./browser.mjs";
 
 // Realtime mode (default, parity with the deleted Electron recorder): the
 // page runs on the wall clock while we pull JPEG frames out over CDP at the
@@ -21,8 +22,16 @@ import { runPacedCapture } from "./pacing.mjs";
 const TITLE_CHECK_INTERVAL_MS = 2000;
 const TITLE_CHECK_GRACE_MS = 10000;
 
-export async function recordRealtime({
-  browser,
+export async function recordRealtime({ browser, ...options } = {}) {
+  const page = await createRecorderPage(browser);
+  try {
+    return await recordRealtimePage(page, options);
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+async function recordRealtimePage(page, {
   url,
   out,
   width,
@@ -39,10 +48,11 @@ export async function recordRealtime({
   noAutoplay = false,
   stopOnTitle = false,
   requiredMocVersion = 0,
+  connectedBrowser = false,
   shouldStop = () => false,
   log = () => {}
-} = {}) {
-  const page = await browser.newPage();
+}) {
+  if (connectedBrowser) await page.bringToFront();
   await page.setViewport({ width, height, deviceScaleFactor: 1 });
   await installLanguagePreset(page);
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
@@ -66,7 +76,14 @@ export async function recordRealtime({
   }
 
   const session = await page.createCDPSession();
+  await watchWebGLStage(page);
   const encoder = startMjpegEncoder({ ffmpeg, out, fps, crf, log });
+  let written = 0;
+  const write = async (buffer) => {
+    if (written % Math.max(1, Math.round(fps)) === 0) await assertWebGLStage(page);
+    await writeFrame(encoder, buffer);
+    written += 1;
+  };
 
   // Ported title-screen watchdog: after the first 10s, check every 2s whether
   // we fell back to the title screen; log (or stop, with --stop-on-title).
@@ -93,14 +110,14 @@ export async function recordRealtime({
   let stats;
   try {
     stats = captureStrategy === "screenshot"
-      ? await captureViaScreenshots({ session, encoder, fps, durationSec, jpegQuality, shouldStop: () => shouldStop() || stoppedOnTitle, log })
-      : await captureViaScreencast({ session, encoder, fps, durationSec, width, height, jpegQuality, shouldStop: () => shouldStop() || stoppedOnTitle, log });
+      ? await captureViaScreenshots({ session, write, fps, durationSec, jpegQuality, shouldStop: () => shouldStop() || stoppedOnTitle, log })
+      : await captureViaScreencast({ session, write, fps, durationSec, width, height, jpegQuality, shouldStop: () => shouldStop() || stoppedOnTitle, log });
+    await assertWebGLStage(page);
   } catch (error) {
     abortEncoder(encoder);
     throw error;
   } finally {
     clearInterval(titleTimer);
-    await page.close().catch(() => {});
   }
 
   const result = await finishEncoder(encoder, { out });
@@ -111,7 +128,7 @@ export async function recordRealtime({
   return { ...stats, effectiveFps, bytes: result.bytes, partial: result.partial };
 }
 
-async function captureViaScreenshots({ session, encoder, fps, durationSec, jpegQuality, shouldStop, log }) {
+async function captureViaScreenshots({ session, write, fps, durationSec, jpegQuality, shouldStop, log }) {
   const capture = async () => {
     const { data } = await session.send("Page.captureScreenshot", { format: "jpeg", quality: jpegQuality });
     return Buffer.from(data, "base64");
@@ -121,7 +138,7 @@ async function captureViaScreenshots({ session, encoder, fps, durationSec, jpegQ
     fps,
     durationSec,
     capture,
-    write: (frame) => writeFrame(encoder, frame),
+    write,
     shouldStop,
     onDuplicate: (frame) => {
       const now = Date.now();
@@ -133,7 +150,7 @@ async function captureViaScreenshots({ session, encoder, fps, durationSec, jpegQ
   });
 }
 
-async function captureViaScreencast({ session, encoder, fps, durationSec, width, height, jpegQuality, shouldStop, log }) {
+async function captureViaScreencast({ session, write, fps, durationSec, width, height, jpegQuality, shouldStop, log }) {
   let latest = null;
   let delivered = 0;
   const waiters = [];
@@ -185,13 +202,13 @@ async function captureViaScreencast({ session, encoder, fps, durationSec, width,
       if (latest === writtenBuffer) duplicated += 1;
       else uniqueFrames += 1;
       writtenBuffer = latest;
-      await writeFrame(encoder, latest);
+      await write(latest);
       frames += 1;
     }
     // An abort that lands before the first slot still must leave a playable
     // file, so fall back to the newest frame instead of an empty stream.
     if (frames === 0 && latest) {
-      await writeFrame(encoder, latest);
+      await write(latest);
       frames = 1;
       uniqueFrames = 1;
     }

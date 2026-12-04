@@ -4,10 +4,16 @@ import {
   bodyText,
   isTitleVisible,
   clickElementByText,
+  dismissTitleOverlays,
+  clickTitleStartInPage,
   setVirtualClockScale,
-  probePageCubismCore
+  probePageCubismCore,
+  assertWebGLStage,
+  watchWebGLStage,
+  installRenderResolution
 } from "./webgal-page.mjs";
 import { live2dCoreMismatchWarning } from "../live2d-compat.mjs";
+import { createRecorderPage } from "./browser.mjs";
 
 // Deterministic recording via an externally-pumped in-page clock — the
 // fallback driver for hosts where HeadlessExperimental.beginFrame traps the
@@ -33,10 +39,13 @@ const START_CLICK_PATTERN = /开始游戏|继续游戏|COMMENCER|CONTINUER|开�
 // and window.__galcodeTickFrame() is the entry point the driver calls each
 // frame. Callbacks that re-register rAF land in the NEXT tick's queue, so a
 // self-scheduling loop (PIXI ticker, our auto-advancer) cannot starve a frame.
-export async function installExternalFrameClock(page, frameMs) {
-  await page.evaluateOnNewDocument((frameMs) => {
+export async function installExternalFrameClock(page, frameMs, { profile = false } = {}) {
+  await page.evaluateOnNewDocument((frameMs, profile) => {
     const realPerformanceNow = performance.now.bind(performance);
     const realDateNow = Date.now.bind(Date);
+    const realRaf = window.requestAnimationFrame.bind(window);
+    const realSetTimeout = window.setTimeout.bind(window);
+    const realClearTimeout = window.clearTimeout.bind(window);
     const perfBase = realPerformanceNow();
     const dateBase = realDateNow();
 
@@ -75,18 +84,22 @@ export async function installExternalFrameClock(page, frameMs) {
     window.clearTimeout = (id) => timers.delete(id);
     window.clearInterval = (id) => timers.delete(id);
 
-    window.__galcodeTickFrame = () => {
+    window.__galcodeTickFrame = (waitForPaint) => {
       virtualMs += frameMs * clockScale;
       const stamp = perfBase + virtualMs;
+      const tickStart = realPerformanceNow();
+      let timerTime = 0;
       if (clockScale > 0) {
         // Timers first (they may schedule rAF), then drain this frame's rAF queue.
         for (const [id, timer] of [...timers]) {
           if (timer.due > virtualMs) continue;
+          const timerStart = profile ? realPerformanceNow() : 0;
           try {
             timer.fn(...timer.args);
           } catch (error) {
             console.error("[galcode external clock] timer callback failed:", error);
           }
+          if (profile) timerTime += realPerformanceNow() - timerStart;
           if (timer.interval) {
             timer.due += timer.interval;
             if (timer.due <= virtualMs) timer.due = virtualMs + timer.interval;
@@ -97,15 +110,78 @@ export async function installExternalFrameClock(page, frameMs) {
       }
       const queue = rafQueue;
       rafQueue = [];
+      let cbTime = 0;
       for (const { callback } of queue) {
+        const cbStart = profile ? realPerformanceNow() : 0;
         try {
           callback(stamp);
         } catch (error) {
           console.error("[galcode external clock] rAF callback failed:", error);
         }
+        if (profile) cbTime += realPerformanceNow() - cbStart;
       }
+      if (profile) {
+        window.__galcodeTickStats = window.__galcodeTickStats || { ticks: 0, cb: 0, rafCount: 0, max: 0, total: 0, timer: 0, gl: {} };
+        if (profile && !window.__galcodeRenderPatched) {
+          window.__galcodeRenderPatched = true;
+          let appRef = null;
+          Object.defineProperty(window, "__PIXI_APP__", {
+            configurable: true,
+            get() { return appRef; },
+            set(value) {
+              appRef = value;
+              if (value && typeof value.render === "function" && !value.__galcodeRenderWrapped) {
+                const original = value.render.bind(value);
+                value.__galcodeRenderWrapped = true;
+                value.render = function (...args) {
+                  const stats = window.__galcodeTickStats;
+                  if (stats) stats.renders = (stats.renders || 0) + 1;
+                  return original(...args);
+                };
+              }
+            },
+          });
+        }
+        if (profile && !window.__galcodeGlPatched) {
+          window.__galcodeGlPatched = true;
+          for (const proto of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+            if (!proto) continue;
+            for (const name of ["texImage2D", "getShaderParameter", "getProgramParameter", "drawElements", "drawArrays", "bufferData", "linkProgram", "compileShader"]) {
+              const original = proto.prototype[name];
+              if (typeof original !== "function") continue;
+              proto.prototype[name] = function (...args) {
+                const stats = window.__galcodeTickStats;
+                if (stats) stats.gl[name] = (stats.gl[name] || 0) + 1;
+                return original.apply(this, args);
+              };
+            }
+          }
+        }
+        const s = window.__galcodeTickStats;
+        s.ticks += 1;
+        s.cb += cbTime;
+        s.rafCount += queue.length;
+        s.timer += timerTime;
+        s.total += realPerformanceNow() - tickStart;
+        if (cbTime > s.max) s.max = cbTime;
+      }
+      if (waitForPaint) return window.__galcodeWaitForPaint();
     };
-  }, frameMs);
+
+    // Wait for Chromium to commit the current frame WITHOUT advancing the
+    // virtual clock. Both rAF and setTimeout are virtualized in this page, so
+    // this must use the real ones captured above.
+    window.__galcodeWaitForPaint = () => new Promise((resolve, reject) => {
+      const timeout = realSetTimeout(
+        () => reject(new Error("Chrome stopped painting. Keep the recording tab visible and the display awake.")),
+        3000
+      );
+      realRaf(() => realRaf(() => {
+        realClearTimeout(timeout);
+        resolve();
+      }));
+    });
+  }, frameMs, profile);
 }
 
 // Time-based auto-advancer for the external clock (performance.now is
@@ -141,7 +217,7 @@ export async function readExternalClock(page) {
 }
 
 async function startScreencastCapture(session, { width, height, quality, frameMs }) {
-  const state = { delivered: 0, latest: null, waiters: [] };
+  const state = { delivered: 0, latest: null, waiters: [], staleTimeouts: 0 };
   const onFrame = (event) => {
     state.delivered += 1;
     state.latest = event.data;
@@ -161,6 +237,10 @@ async function startScreencastCapture(session, { width, height, quality, frameMs
   });
   return {
     get delivered() { return state.delivered; },
+    get staleTimeouts() { return state.staleTimeouts; },
+    // Returns `{ data, stale }`. `stale: true` means no new frame arrived in
+    // time and `data` is the PREVIOUS image — callers must not encode it as a
+    // new frame (that is what produced "freeze then jump" duplicates).
     async next(before) {
       if (state.delivered === before) {
         await new Promise((resolve) => {
@@ -172,7 +252,11 @@ async function startScreencastCapture(session, { width, height, quality, frameMs
           state.waiters.push(waiter);
         });
       }
-      return state.latest;
+      if (state.delivered === before) {
+        state.staleTimeouts += 1;
+        return { data: state.latest, stale: true };
+      }
+      return { data: state.latest, stale: false };
     },
     async stop() {
       session.off("Page.screencastFrame", onFrame);
@@ -201,30 +285,82 @@ export async function recordVtPolicy({
   autoAdvanceIntervalMs = 4000,
   requiredMocVersion = 0,
   stopOnTitle = false,
+  connectedBrowser = false,
+  resolution = 1,
   shouldStop = () => false,
   log = () => {}
 } = {}) {
   const recordStarted = Date.now();
   const frameMs = 1000 / fps;
-  const page = await browser.newPage();
-  await page.setViewport({ width, height, deviceScaleFactor: 1 });
-  const session = await page.createCDPSession();
-  const profile = { tickMs: 0, captureMs: 0, decodeMs: 0, writeMs: 0 };
+  const page = await createRecorderPage(browser);
+  let session;
+  const profile = { tickMs: 0, captureMs: 0, decodeMs: 0, writeMs: 0, staleFallbacks: 0, noopMs: 0 };
   let screencast = null;
+  let staleStreak = 0;
+  const staleLimit = Math.max(1, Number(process.env.GALCODE_VT_STALE_LIMIT) || 12);
+
+  // Turn the screencast off and continue on plain Page.captureScreenshot. The
+  // two readback paths must never run at the same time: on Mesa/llvmpipe the
+  // concurrent readback destroys the WebGL context after the first frame.
+  const switchToScreenshotCapture = async (reason) => {
+    if (!screencast) return;
+    const cast = screencast;
+    screencast = null;
+    await cast.stop().catch(() => {});
+    log(`external-clock: ${reason}; switched to synchronized screenshots for the rest of the take`);
+  };
 
   // Tick the page's clock by exactly one frame, then (optionally) capture.
   const pumpFrame = async (screenshot) => {
     try {
       const before = screencast?.delivered || 0;
       const tickStarted = performance.now();
-      await page.evaluate(() => window.__galcodeTickFrame());
+      // With screencast the frame is delivered after paint, so the tick does
+      // not need to block on compositing. The screenshot path does, because
+      // captureScreenshot reads whatever is currently composited.
+      await page.evaluate((paint) => window.__galcodeTickFrame(paint), screenshot && !screencast);
       profile.tickMs += performance.now() - tickStarted;
+      if (process.env.GALCODE_RECORD_PROFILE === "1") {
+        const noopStarted = performance.now();
+        await page.evaluate(() => 1);
+        profile.noopMs = (profile.noopMs || 0) + (performance.now() - noopStarted);
+      }
       if (!screenshot) return null;
       const captureStarted = performance.now();
       if (screencast) {
-        const data = await screencast.next(before);
+        let frame = await screencast.next(before);
+        // The very first frames after startScreencast can time out before the
+        // compositor has produced anything at all. Wait once more before
+        // declaring a stale repeat, otherwise the take dies on frame 1.
+        if (!frame.data) {
+          frame = await screencast.next(screencast.delivered);
+        }
         profile.captureMs += performance.now() - captureStarted;
-        if (data) return data;
+        if (frame.data && !frame.stale) {
+          staleStreak = 0;
+          return { data: frame.data, stale: false };
+        }
+        if (!frame.data) {
+          // Nothing has ever been delivered. Stop the screencast first (the two
+          // readback paths must not overlap) and take a plain screenshot so the
+          // take can continue instead of dying on frame 1.
+          await switchToScreenshotCapture("the screencast delivered no frame at all");
+          const shot = await session.send("Page.captureScreenshot", {
+            format: "jpeg",
+            quality: jpegQuality,
+            captureBeyondViewport: false,
+            optimizeForSpeed: true
+          });
+          profile.captureMs += performance.now() - captureStarted;
+          return { data: shot?.data ?? null, stale: false };
+        }
+        // No new screencast frame in time. Do NOT fall back to
+        // Page.captureScreenshot here: on software rasterizers (Mesa/llvmpipe)
+        // a screenshot readback concurrent with an active screencast kills the
+        // WebGL context after the first frame. Report the repeat instead.
+        profile.staleFallbacks += 1;
+        staleStreak += 1;
+        return { data: frame.data, stale: true };
       }
       const shot = await session.send("Page.captureScreenshot", {
         format: "jpeg",
@@ -233,7 +369,7 @@ export async function recordVtPolicy({
         optimizeForSpeed: true
       });
       profile.captureMs += performance.now() - captureStarted;
-      return shot?.data ?? null;
+      return { data: shot?.data ?? null, stale: false };
     } catch (error) {
       throw new Error(`external-clock recording failed: ${error.message}`);
     }
@@ -260,8 +396,13 @@ export async function recordVtPolicy({
   };
 
   try {
+    if (connectedBrowser) await page.bringToFront();
+    await page.setViewport({ width, height, deviceScaleFactor: 1 });
+    session = await page.createCDPSession();
     await installLanguagePreset(page);
-    await installExternalFrameClock(page, frameMs);
+    await installExternalFrameClock(page, frameMs, { profile: process.env.GALCODE_RECORD_PROFILE === "1" });
+    const scaled = await installRenderResolution(page, resolution);
+    if (scaled) log(`external-clock: rendering the stage at ${resolution}x pixel density (logical layout unchanged)`);
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
 
     for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -280,14 +421,35 @@ export async function recordVtPolicy({
     );
     if (await isTitleVisible(page)) {
       await pump(Math.round(fps / 2));
-      await page.keyboard.press("Space").catch(() => {});
-      await pump(Math.max(2, Math.round(fps / 5)));
-      if (!(await clickElementByText(page, START_CLICK_PATTERN))) await clickAt(width * 0.095, height * 0.26);
-      await pump(Math.max(2, Math.round(fps / 5)));
-      if (await isTitleVisible(page)) await clickAt(width * 0.095, height * 0.26);
+      for (let attempt = 0; attempt < 3 && await isTitleVisible(page); attempt += 1) {
+        await dismissTitleOverlays(page);
+        if (!(await clickTitleStartInPage(page)) && !(await clickElementByText(page, START_CLICK_PATTERN))) {
+          await clickAt(width * 0.095, height * 0.26);
+        }
+        await pump(Math.max(2, Math.round(fps / 5)));
+      }
+      if (await isTitleVisible(page)) throw new Error("Could not enter the WebGAL story from the title screen.");
+      log("external-clock: entered the WebGAL story");
     }
 
     await pumpUntil(() => isVisible(CANVAS_SELECTOR), fps * 45, "stage canvas");
+
+    if (process.env.GALCODE_RECORD_PROFILE === "1") {
+      const canvas = await page.evaluate(() => {
+        const c = document.querySelector("canvas");
+        if (!c) return null;
+        const rect = c.getBoundingClientRect();
+        const renderer = window.__PIXI_APP__?.renderer;
+        return {
+          backing: [c.width, c.height],
+          css: [c.style.width, c.style.height],
+          box: [Math.round(rect.width), Math.round(rect.height)],
+          viewport: [innerWidth, innerHeight],
+          resolution: renderer ? renderer.resolution : null,
+        };
+      }).catch(() => null);
+      log(`external-clock profile: canvas ${JSON.stringify(canvas)}`);
+    }
 
     if (requiredMocVersion >= 5) {
       const latest = await probePageCubismCore(page);
@@ -329,7 +491,10 @@ export async function recordVtPolicy({
       await pump(settleFrames);
     }
 
-    if (process.env.GALCODE_VT_CAPTURE !== "screenshot") {
+    await watchWebGLStage(page);
+    if (connectedBrowser || process.env.GALCODE_VT_CAPTURE === "screenshot") {
+      log("external-clock: using synchronized screenshots");
+    } else {
       screencast = await startScreencastCapture(session, { width, height, quality: jpegQuality, frameMs });
       log("external-clock: using screencast frame delivery");
     }
@@ -338,17 +503,86 @@ export async function recordVtPolicy({
     let frames = 0;
     let stoppedOnTitle = false;
     const started = Date.now();
-    try {
-      while (frames < totalFrames && !shouldStop() && !stoppedOnTitle) {
-        const data = await pumpFrame(true);
-        if (!data) throw new Error("external-clock: Page.captureScreenshot returned no data");
-        const decodeStarted = performance.now();
-        const buffer = Buffer.from(data, "base64");
-        profile.decodeMs += performance.now() - decodeStarted;
+    // Encoding runs in its own chain so the ffmpeg write of frame N overlaps
+    // the render+capture of frame N+1. The queue is bounded: at most
+    // `writeWindow` frames may be in flight, which keeps memory flat while
+    // still hiding the write behind the next render. Frames stay in order
+    // because a single chain consumes the queue.
+    const writeWindow = Math.max(1, Math.min(8, Number(process.env.GALCODE_WRITE_WINDOW) || 4));
+    const pending = [];
+    let writerChain = Promise.resolve();
+    let writerError = null;
+    let written = 0;
+    const drainOne = () => {
+      if (writerError) return writerChain;
+      writerChain = writerChain.then(async () => {
+        if (writerError) return;
+        // The shift is deferred, so `pending.length` observed by the caller is
+        // always ahead of what has actually been consumed. Take whatever is
+        // there and stop when the queue is empty instead of assuming one
+        // buffer per scheduled consumer.
+        const buffer = pending.shift();
+        if (!buffer) return;
         const writeStarted = performance.now();
-        await writeFrame(encoder, buffer);
+        try {
+          await writeFrame(encoder, buffer);
+        } catch (error) {
+          writerError = error;
+          return;
+        }
         profile.writeMs += performance.now() - writeStarted;
+        written += 1;
+        if (written === 1 || written % Math.max(1, Math.round(fps * 10)) === 0) {
+          log(`external-clock: wrote frame ${written}/${totalFrames}`);
+        }
+      });
+      return writerChain;
+    };
+    try {
+      let iterStarted = performance.now();
+      let profilerOn = false;
+      if (process.env.GALCODE_RECORD_PROFILE === "1") {
+        try {
+          await session.send("Profiler.enable");
+          await session.send("Profiler.setSamplingInterval", { interval: 500 });
+          await session.send("Profiler.start");
+          profilerOn = true;
+        } catch (error) {
+          log(`external-clock profile: CPU profiler unavailable (${error.message})`);
+        }
+      }
+      const noCapture = process.env.GALCODE_VT_NO_CAPTURE === "1";
+      while (frames < totalFrames && !shouldStop() && !stoppedOnTitle) {
+        const loopStart = iterStarted;
+        const frame = await pumpFrame(!noCapture);
+        const afterPump = performance.now();
+        if (frames % Math.max(1, Math.round(fps)) === 0) await assertWebGLStage(page);
+        const afterAssert = performance.now();
+        if (process.env.GALCODE_RECORD_PROFILE === "1") {
+          profile.loopMs = (profile.loopMs || 0) + (afterAssert - loopStart);
+          profile.pumpMs = (profile.pumpMs || 0) + (afterPump - loopStart);
+          profile.assertMs = (profile.assertMs || 0) + (afterAssert - afterPump);
+        }
+        iterStarted = afterAssert;
+        if (noCapture) {
+          frames += 1;
+          iterStarted = performance.now();
+          continue;
+        }
+        if (!frame?.data) throw new Error("external-clock: frame capture returned no data");
+        if (frame.stale && staleStreak >= staleLimit) {
+          await switchToScreenshotCapture(`${staleStreak} consecutive frames missed the screencast window`);
+        }
+        const decodeStarted = performance.now();
+        const buffer = Buffer.from(frame.data, "base64");
+        profile.decodeMs += performance.now() - decodeStarted;
+        pending.push(buffer);
         frames += 1;
+        if (writerError) throw writerError;
+        if (pending.length >= writeWindow) await drainOne();
+        else drainOne();
+        if (process.env.GALCODE_RECORD_PROFILE === "1") profile.tailMs = (profile.tailMs || 0) + (performance.now() - iterStarted);
+        iterStarted = performance.now();
 
         if (stopOnTitle && frames % Math.max(1, Math.round(fps)) === 0 && frames * frameMs > 10000) {
           if (await isTitleVisible(page)) {
@@ -357,13 +591,41 @@ export async function recordVtPolicy({
           }
         }
       }
+      if (profilerOn) {
+        try {
+          const { profile: cpu } = await session.send("Profiler.stop");
+          const byId = new Map((cpu.nodes || []).map((n) => [n.id, n]));
+          const self = new Map();
+          const deltas = cpu.timeDeltas || [];
+          const samples = cpu.samples || [];
+          for (let i = 0; i < samples.length; i += 1) {
+            const node = byId.get(samples[i]);
+            if (!node) continue;
+            const key = `${node.callFrame.functionName || "(anonymous)"} @ ${(node.callFrame.url || "").split("/").pop() || "?"}`;
+            self.set(key, (self.get(key) || 0) + (deltas[i] || 0));
+          }
+          const top = [...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+          log(`external-clock profile: main-thread self-time top (${(samples.length / 1000).toFixed(1)}k samples): ${top.map(([k, v]) => `${k}=${(v / 1000).toFixed(2)}s`).join(" | ")}`);
+        } catch (error) {
+          log(`external-clock profile: CPU profile readback failed (${error.message})`);
+        }
+      }
+      // Flush everything still queued before finalizing the encoder.
+      while (pending.length > 0 && !writerError) await drainOne();
+      await writerChain;
+      if (writerError) throw writerError;
+      await assertWebGLStage(page);
     } catch (error) {
+      // Let queued frames land so ffmpeg sees a clean, ordered stream, then
+      // abort. Dropping the queue mid-write would truncate a frame.
+      await writerChain.catch(() => {});
       abortEncoder(encoder);
       throw error;
     } finally {
       if (screencast) await screencast.stop();
     }
     const finalClock = await readExternalClock(page).catch(() => null);
+    const tickStats = await page.evaluate(() => window.__galcodeTickStats ?? null).catch(() => null);
     await page.close().catch(() => {});
 
     const result = await finishEncoder(encoder, { out });
@@ -371,9 +633,49 @@ export async function recordVtPolicy({
     log(`external-clock: captured ${frames}/${totalFrames} frames in ${wallSec.toFixed(2)}s wall time; virtual advances: ${finalClock?.advances ?? "?"}`);
     if (process.env.GALCODE_RECORD_PROFILE === "1") {
       log(`external-clock profile: init=${((started - recordStarted) / 1000).toFixed(2)}s tick=${(profile.tickMs / 1000).toFixed(2)}s capture=${(profile.captureMs / 1000).toFixed(2)}s decode=${(profile.decodeMs / 1000).toFixed(2)}s ffmpeg-write=${(profile.writeMs / 1000).toFixed(2)}s`);
+      if (tickStats && tickStats.ticks > 0) {
+        const perTick = profile.tickMs / tickStats.ticks;
+        const inPage = tickStats.total / tickStats.ticks;
+        log(`external-clock profile: page-raf=${(tickStats.cb / 1000).toFixed(2)}s per-frame-cb=${(tickStats.cb / tickStats.ticks).toFixed(1)}ms cbs-per-frame=${(tickStats.rafCount / tickStats.ticks).toFixed(1)} slowest-cb=${(tickStats.max / 1000).toFixed(2)}s`);
+        log(`external-clock profile: per-tick=${perTick.toFixed(1)}ms in-page=${inPage.toFixed(1)}ms ipc+wait=${(perTick - inPage).toFixed(1)}ms timers=${(tickStats.timer / tickStats.ticks).toFixed(1)}ms`);
+        log(`external-clock profile: loop=${((profile.loopMs || 0) / frames).toFixed(1)}ms/f pump=${((profile.pumpMs || 0) / frames).toFixed(1)}ms assert=${((profile.assertMs || 0) / frames).toFixed(1)}ms tail=${((profile.tailMs || 0) / frames).toFixed(1)}ms frames=${frames}`);
+        const glTop = Object.entries(tickStats.gl || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}=${(v / tickStats.ticks).toFixed(1)}/f`).join(" ");
+        log(`external-clock profile: gl-calls ${glTop}`);
+        log(`external-clock profile: renders=${((tickStats.renders || 0) / tickStats.ticks).toFixed(2)}/f`);
+        const canvas = await page.evaluate(() => {
+          const c = document.querySelector("canvas");
+          if (!c) return null;
+          const app = document.getElementById("app");
+          const rect = c.getBoundingClientRect();
+          return {
+            backing: [c.width, c.height],
+            css: [c.style.width, c.style.height],
+            box: [Math.round(rect.width), Math.round(rect.height)],
+            appBox: app ? [app.style.width, app.style.height, app.style.scale] : null,
+            viewport: [innerWidth, innerHeight],
+          };
+        }).catch(() => null);
+        log(`external-clock profile: canvas ${JSON.stringify(canvas)}`);
+        log(`external-clock profile: noop-evaluate=${((profile.noopMs || 0) / tickStats.ticks).toFixed(1)}ms per frame (main-thread latency baseline)`);
+      }
+
     }
     if (result.partial) log(`ffmpeg exited with ${result.exitCode} but the output video exists — keeping it (partial success)`);
-    return { frames, duplicatedFrames: 0, wallSec, effectiveFps: frames / wallSec, bytes: result.bytes, partial: result.partial, stoppedOnTitle, profile };
+    if (profile.staleFallbacks > 0) {
+      log(`external-clock: ${profile.staleFallbacks} frame(s) missed the screencast window and were encoded from the previous image`);
+    }
+    return {
+      frames,
+      duplicatedFrames: profile.staleFallbacks,
+      staleFallbacks: profile.staleFallbacks,
+      resolution,
+      wallSec,
+      effectiveFps: frames / wallSec,
+      bytes: result.bytes,
+      partial: result.partial,
+      stoppedOnTitle,
+      profile
+    };
   } catch (error) {
     await page.close().catch(() => {});
     throw error;

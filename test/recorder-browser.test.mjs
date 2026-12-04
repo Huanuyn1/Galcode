@@ -9,6 +9,7 @@ import {
   checkInstallIntegrity,
   ensureRecorderBrowser,
   recorderBrowserStatus,
+  createRecorderPage,
   launchArgsForMode,
   launchRecorderBrowser,
   deterministicLaunchArgs
@@ -194,6 +195,40 @@ describe("recorderBrowserStatus (doctor row)", () => {
   });
 });
 
+describe("createRecorderPage", () => {
+  it("uses the persistent default context when the browser exposes one", async () => {
+    const page = { id: "default-context-page" };
+    let legacyCalls = 0;
+    const browser = {
+      defaultBrowserContext: () => ({ newPage: async () => page }),
+      newPage: async () => { legacyCalls += 1; return { id: "incognito-page" }; }
+    };
+    await expect(createRecorderPage(browser)).resolves.toBe(page);
+    expect(legacyCalls).toBe(0);
+  });
+
+  it("falls back to browser.newPage for older or headless browser mocks", async () => {
+    const page = { id: "legacy-page" };
+    let legacyCalls = 0;
+    const browser = {
+      newPage: async () => { legacyCalls += 1; return page; }
+    };
+    await expect(createRecorderPage(browser)).resolves.toBe(page);
+    expect(legacyCalls).toBe(1);
+  });
+
+  it("falls back when the default context has no newPage method", async () => {
+    const page = { id: "fallback-page" };
+    let legacyCalls = 0;
+    const browser = {
+      defaultBrowserContext: () => ({}),
+      newPage: async () => { legacyCalls += 1; return page; }
+    };
+    await expect(createRecorderPage(browser)).resolves.toBe(page);
+    expect(legacyCalls).toBe(1);
+  });
+});
+
 describe("launch args", () => {
   it("realtime args carry the proven WebGAL switches; deterministic adds begin-frame control", () => {
     const realtime = launchArgsForMode("realtime", { width: 1280, height: 720 });
@@ -233,6 +268,133 @@ describe("launch args", () => {
   });
 });
 
+describe("mesa backend", () => {
+  afterEach(async () => {
+    const { setGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+  });
+
+  it("swaps the SwiftShader switches for the ANGLE/EGL pair under GALCODE_GPU=mesa", async () => {
+    const { setGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference("mesa");
+    const args = launchArgsForMode("realtime", { width: 1280, height: 720 });
+    expect(args).toContain("--use-gl=angle");
+    expect(args).toContain("--use-angle=gl-egl");
+    expect(args).toContain("--disable-gpu-compositing");
+    expect(args).not.toContain("--enable-unsafe-swiftshader");
+  });
+
+  it("hands llvmpipe the env that keeps its JIT from emitting SVE", async () => {
+    const { setGpuPreference, mesaBackendEnv } = await import("../src/recorder/browser.mjs");
+    setGpuPreference("mesa");
+    const env = mesaBackendEnv();
+    expect(env.GALLIVM_PERF).toBe("nopt");
+    expect(env.LIBGL_ALWAYS_SOFTWARE).toBe("1");
+    setGpuPreference(null);
+    expect(mesaBackendEnv()).toBe(null);
+  });
+
+  it("retries on Mesa when SwiftShader cannot rasterize, and remembers the backend", async () => {
+    const { ensureRecorderBrowser, setGpuPreference, currentGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+    const attempts = [];
+    const result = await ensureRecorderBrowser({
+      cacheDir: tmp,
+      log: () => {},
+      mesaAvailable: true,
+      installImpl: stubInstall(),
+      probeImpl: async () => {
+        const backend = currentGpuPreference() === "mesa" ? "mesa" : "swiftshader";
+        attempts.push(backend);
+        return backend === "mesa"
+          ? { ok: true, noSandbox: true, renderer: "ANGLE (Mesa, llvmpipe)" }
+          : { ok: false, gpuBackendFailure: true, error: "WebGL is not usable: context lost (SwiftShader)" };
+      }
+    });
+    expect(result.gpuBackend).toBe("mesa");
+    expect(attempts.filter((b) => b === "mesa")).toHaveLength(1);
+    expect(attempts[0]).toBe("swiftshader");
+    const manifest = JSON.parse(await fs.readFile(path.join(tmp, "manifest.json"), "utf8"));
+    expect(manifest.gpuBackend).toBe("mesa");
+  });
+
+  it("leaves the backend alone when the host has no Mesa to fall back to", async () => {
+    const { ensureRecorderBrowser, setGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+    await expect(ensureRecorderBrowser({
+      cacheDir: tmp,
+      log: () => {},
+      mesaAvailable: false,
+      installImpl: stubInstall(),
+      probeImpl: async () => ({ ok: false, gpuBackendFailure: true, error: "WebGL is not usable: context lost (SwiftShader)" })
+    })).rejects.toThrow(/failed capability probe/);
+  });
+
+  it("falls back to Mesa after a first-install GPU probe failure WITHOUT re-downloading", async () => {
+    const { ensureRecorderBrowser, setGpuPreference, currentGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+    let installs = 0;
+    const result = await ensureRecorderBrowser({
+      cacheDir: tmp,
+      log: () => {},
+      mesaAvailable: true,
+      installImpl: async (options) => { installs += 1; return stubInstall()(options); },
+      probeImpl: async () => currentGpuPreference() === "mesa"
+        ? { ok: true, noSandbox: true, renderer: "ANGLE (Mesa, llvmpipe)" }
+        : { ok: false, gpuBackendFailure: true, error: "WebGL is not usable: context lost (SwiftShader)" }
+    });
+    expect(result.gpuBackend).toBe("mesa");
+    // The GPU failure must short-circuit the download-retry loop: the same
+    // binary on Mesa is probed in place, not fetched again.
+    expect(installs).toBe(1);
+  });
+
+  it("does not retry on Mesa for non-GPU setup failures", async () => {
+    const { ensureRecorderBrowser, setGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+    let installs = 0;
+    await expect(ensureRecorderBrowser({
+      cacheDir: tmp,
+      log: () => {},
+      mesaAvailable: true,
+      installImpl: async () => { installs += 1; throw new Error("network unreachable"); },
+      probeImpl: async () => { throw new Error("must not probe"); }
+    })).rejects.toThrow(/Could not set up the recorder browser/);
+    // Only the install loop's own single retry — no full Mesa rerun on top.
+    expect(installs).toBe(2);
+  });
+
+  it("lets an explicit GALCODE_GPU override the remembered Mesa backend", async () => {
+    const { ensureRecorderBrowser, setGpuPreference, currentGpuPreference } = await import("../src/recorder/browser.mjs");
+    setGpuPreference(null);
+    // Settle this cache dir on Mesa first.
+    await ensureRecorderBrowser({
+      cacheDir: tmp,
+      log: () => {},
+      mesaAvailable: true,
+      installImpl: stubInstall(),
+      probeImpl: async () => currentGpuPreference() === "mesa"
+        ? { ok: true, noSandbox: true }
+        : { ok: false, gpuBackendFailure: true, error: "WebGL is not usable: context lost" }
+    });
+    expect(currentGpuPreference()).toBe("mesa");
+    setGpuPreference(null);
+    process.env.GALCODE_GPU = "swiftshader";
+    try {
+      await ensureRecorderBrowser({
+        cacheDir: tmp,
+        log: () => {},
+        mesaAvailable: true,
+        installImpl: stubInstall(),
+        probeImpl: async () => ({ ok: true })
+      });
+      expect(currentGpuPreference()).toBe("swiftshader");
+    } finally {
+      delete process.env.GALCODE_GPU;
+    }
+  });
+});
+
 describe("probe sandbox self-healing", () => {
   it("retries sandboxless when the browser crashes after launch, and remembers", async () => {
     const { probeBrowserCapabilities } = await import("../src/recorder/browser.mjs");
@@ -250,8 +412,18 @@ describe("probe sandbox self-healing", () => {
           process: () => null
         };
       }
+      // Sandboxless launch survives beginFrame AND the raster probe: the page
+      // mock must cover everything probeWebGLCapability touches (the probe no
+      // longer waves a broken page through as "skipped").
+      const page = {
+        createCDPSession: async () => ({ send: async () => ({}) }),
+        setViewport: async () => {},
+        setContent: async () => {},
+        evaluate: async () => ({ ok: true, renderer: "mock-renderer" }),
+        close: async () => {}
+      };
       return {
-        newPage: async () => ({ createCDPSession: async () => ({ send: async () => ({}) }) }),
+        newPage: async () => page,
         close: async () => {},
         process: () => null
       };
@@ -259,7 +431,30 @@ describe("probe sandbox self-healing", () => {
     const result = await probeBrowserCapabilities("/fake/exe", { launchImpl });
     expect(result.ok).toBe(true);
     expect(result.noSandbox).toBe(true);
+    expect(result.renderer).toBe("mock-renderer");
     expect(calls).toEqual([false, true]);
+  });
+
+  it("fails as a GPU backend failure when the raster probe itself crashes", async () => {
+    const { probeBrowserCapabilities } = await import("../src/recorder/browser.mjs");
+    // beginFrame responds fine, but the tab dies when the probe draws — the
+    // SwiftShader-SIGILL failure mode. This must NOT be waved through as a
+    // skipped probe, or the host goes on to record a white video.
+    const launchImpl = async () => ({
+      newPage: async () => ({
+        createCDPSession: async () => ({ send: async () => ({}) }),
+        setViewport: async () => {},
+        setContent: async () => {},
+        evaluate: async () => { throw new Error("Target crashed"); },
+        close: async () => {}
+      }),
+      close: async () => {},
+      process: () => null
+    });
+    const result = await probeBrowserCapabilities("/fake/exe", { launchImpl });
+    expect(result.ok).toBe(false);
+    expect(result.gpuBackendFailure).toBe(true);
+    expect(result.error).toMatch(/raster probe could not run/);
   });
 
   it("propagates needsNoSandbox through the manifest", async () => {

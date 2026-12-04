@@ -110,4 +110,74 @@ describe("recordProject cleanup on early failure", () => {
     });
     expect(launches).toEqual(["realtime"]);
   });
+
+  it("records through a connected Chrome without downloading a browser or closing Chrome", async () => {
+    const browserUrl = "http://127.0.0.1:9222";
+    const browser = { disconnect: vi.fn(), close: vi.fn() };
+    const connectBrowser = vi.fn(async () => browser);
+    const ensureBrowser = vi.fn();
+    const probeRaster = vi.fn(async () => "test renderer");
+    const out = path.join(tmp, "final.mp4");
+    const recordVtPolicy = vi.fn(async ({ out }) => {
+      await fs.writeFile(out, "new video");
+      return { frames: 24 };
+    });
+
+    await recordProject(tmp, { quiet: true, duration: 1, noBgm: true, browserUrl }, {
+      startWebGALPreview: async () => ({ child: null, url: "http://127.0.0.1:3000" }),
+      connectBrowser, ensureBrowser, probeRaster, recordVtPolicy
+    });
+
+    expect(connectBrowser).toHaveBeenCalledWith(browserUrl);
+    expect(ensureBrowser).not.toHaveBeenCalled();
+    expect(probeRaster).toHaveBeenCalledWith(browser);
+    expect(recordVtPolicy).toHaveBeenCalledWith(expect.objectContaining({ browser, connectedBrowser: true, fps: 24 }));
+    expect(browser.disconnect).toHaveBeenCalledOnce();
+    expect(browser.close).not.toHaveBeenCalled();
+    expect(await fs.readFile(out, "utf8")).toBe("new video");
+    expect((await fs.readdir(tmp)).sort()).toEqual(["final.mp4", "game"]);
+  });
+
+  it("keeps the old output when a WebGL failure interrupts recording", async () => {
+    const out = path.join(tmp, "final.mp4");
+    await fs.writeFile(out, "previous video");
+    const browser = { disconnect: vi.fn() };
+    await expect(recordProject(tmp, {
+      url: "http://127.0.0.1:3000", quiet: true, duration: 1, noBgm: true, browserUrl: "http://127.0.0.1:9222"
+    }, {
+      connectBrowser: async () => browser,
+      probeRaster: async () => "test renderer",
+      recordVtPolicy: async ({ out }) => {
+        await fs.writeFile(out, "broken frames");
+        throw new Error("WebGL context lost");
+      }
+    })).rejects.toThrow("WebGL context lost");
+
+    expect(browser.disconnect).toHaveBeenCalledOnce();
+    expect(await fs.readFile(out, "utf8")).toBe("previous video");
+    expect((await fs.readdir(tmp)).sort()).toEqual(["final.mp4", "game"]);
+  });
+
+  it("keeps the dry take when the BGM mix throws unexpectedly", async () => {
+    const out = path.join(tmp, "final.mp4");
+    const browser = { disconnect: vi.fn() };
+    const result = await recordProject(tmp, {
+      url: "http://127.0.0.1:3000", quiet: true, duration: 1, browserUrl: "http://127.0.0.1:9222"
+    }, {
+      connectBrowser: async () => browser,
+      probeRaster: async () => "test renderer",
+      recordVtPolicy: async ({ out }) => {
+        await fs.writeFile(out, "new video");
+        return { frames: 24 };
+      },
+      mixBgm: async () => { throw new Error("simulated mix crash"); }
+    });
+
+    // The recording is the expensive artifact (hours on software rendering):
+    // a mix failure must never take it down with the temp dir.
+    expect(result.bgm.mixed).toBe(false);
+    expect(result.bgm.reason).toBe("mix-error");
+    expect(await fs.readFile(out, "utf8")).toBe("new video");
+    expect((await fs.readdir(tmp)).sort()).toEqual(["final.mp4", "game"]);
+  });
 });
