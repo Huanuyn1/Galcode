@@ -1,6 +1,6 @@
 # Galcode 更新计划
 
-## v1.0 — 首个正式版（当前版本）
+## v1.0 — 首个正式版（已发布；当前为 1.2.x，后续迭代见 [CHANGELOG.md](CHANGELOG.md)）
 
 - dsh TUI 创作台 + MCP 服务器 + 旧版 CLI 三形态齐备
 - 确定性录制为默认出片路径;external-clock 回退驱动覆盖 beginFrame 会崩的宿主(macOS 26 arm64)
@@ -22,7 +22,7 @@ GUI 弃用，项目转为以 dsh（DeepSeek Harness）为主体的终端应用�
 
 让"录屏"以工程化的方式回归，不再依赖脆弱的实时录制：
 
-- ~~录制回归：从 WebGAL 预览页面直接产出成片视频~~（已在 next 分支落地：`galcode record`，基于 pinned chrome-headless-shell + CDP 帧管线 + BGM 后期混音）
+- ~~录制回归：从 WebGAL 预览页面直接产出成片视频~~（已落地并合入 main：`galcode record`，基于 pinned chrome-headless-shell + CDP 帧管线 + BGM 后期混音）
 - ~~基于 Chromium beginFrame 的确定性逐帧渲染（帧时钟由渲染器驱动，不再靠墙钟截图）~~（已成为默认录制模式；realtime 仅作快速预览）
 - canvas MV：为歌曲类二创提供程序化 MV 画面生成
 
@@ -62,3 +62,6 @@ fork 社区 `dsh-tui`，做 Galcode 专属的面板定制：
 | v0.1.0 | 2026-06 | 基础 CLI、AI 剧本生成、Live2D 渲染、Electron 录制、BGM 混音 |
 | v0.1.2 | 2026-10 | MCP 服务器：角色/素材/schema 资源 + 校验、编译、预览工具，接入主流 agent 工具 |
 | v0.2 | 2026-10 | TUI 化：GUI 弃用，dsh 主体 TUI 创作台，preview 取代录制，测试与 CI 补齐 |
+| v1.0 | 2026-10-22 | 首个正式版：三形态齐备、确定性录制默认、Live2D 冻结修复、chara 新版包索引 |
+| v1.1 | 2026-10-27 | DSH 与创作编排（详见 [CHANGELOG.md](CHANGELOG.md)） |
+| v1.2 | 2026-12-02 | aarch64 宿主支持、录制加固、`--browser-url` Android Chrome 硬件加速（详见 [CHANGELOG.md](CHANGELOG.md)） |

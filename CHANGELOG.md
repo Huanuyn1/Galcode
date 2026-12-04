@@ -28,7 +28,7 @@
 - 修复 `--resolution` 之前从未生效：`window.__PIXI_APP__` 的赋值早于 `evaluateOnNewDocument` 注入的 trap，setter 一次都没被调用，`renderer.resolution` 恒为 1。改为修补 `PIXI.Renderer.prototype.resize`，并在 `resize` 之后显式把 `view.style.width/height` 钉回逻辑尺寸——WebGAL 的 `PIXI.Application` 没有开 `autoDensity`，只降 `resolution` 会让画面缩到左上角四分之一、其余黑边。默认 `resolution = 0.5`（四分之一像素，构图不变），`--resolution 1` 恢复原生。
 - 新增 `GALCODE_MESA_EXTRA_ARGS` 环境变量，用于向 Mesa 后端透传额外的 Chrome 参数。
 - `galcode browser probe` 尊重安装时已选定的后端（读 manifest 的 `gpuBackend`），不再在 Mesa 可用的主机上用默认 SwiftShader 误判失败。
-- 文档：README 新增「软件渲染后端」「软件渲染下的录制速度与帧均匀性」两节；`docs/录制工具变更说明.md` 记录改动理由、影响面与验证数据（21 files / 154 passed 1 skipped、120 帧 62.97s、480 帧帧间隔全 41.7ms）。
+- 文档：README 新增「软件渲染后端」「软件渲染下的录制速度与帧均匀性」两节，记录改动理由、影响面与验证数据（120 帧 62.97s、480 帧帧间隔全 41.7ms）。
 
 ### 录制（审阅修复与 Android Chrome 硬件加速）
 
