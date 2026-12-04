@@ -157,4 +157,27 @@ describe("recordProject cleanup on early failure", () => {
     expect(await fs.readFile(out, "utf8")).toBe("previous video");
     expect((await fs.readdir(tmp)).sort()).toEqual(["final.mp4", "game"]);
   });
+
+  it("keeps the dry take when the BGM mix throws unexpectedly", async () => {
+    const out = path.join(tmp, "final.mp4");
+    const browser = { disconnect: vi.fn() };
+    const result = await recordProject(tmp, {
+      url: "http://127.0.0.1:3000", quiet: true, duration: 1, browserUrl: "http://127.0.0.1:9222"
+    }, {
+      connectBrowser: async () => browser,
+      probeRaster: async () => "test renderer",
+      recordVtPolicy: async ({ out }) => {
+        await fs.writeFile(out, "new video");
+        return { frames: 24 };
+      },
+      mixBgm: async () => { throw new Error("simulated mix crash"); }
+    });
+
+    // The recording is the expensive artifact (hours on software rendering):
+    // a mix failure must never take it down with the temp dir.
+    expect(result.bgm.mixed).toBe(false);
+    expect(result.bgm.reason).toBe("mix-error");
+    expect(await fs.readFile(out, "utf8")).toBe("new video");
+    expect((await fs.readdir(tmp)).sort()).toEqual(["final.mp4", "game"]);
+  });
 });

@@ -471,7 +471,7 @@ AI environment:
 Recording:
   galcode record <projectDir> [--out final.mp4] [--duration 180] [--fps 30]
                  [--width 1280] [--height 720] [--url http://localhost:3000]
-                 [--browser-url http://127.0.0.1:9222]
+                 [--browser-url http://127.0.0.1:9222] [--resolution 0.5]
                  [--mode realtime|deterministic] [--deterministic] [--no-bgm]
   galcode browser status|probe [--browser-url http://127.0.0.1:9222]
                  Probe beginFrame in the pinned browser or test WebGL drawing
@@ -480,6 +480,8 @@ Recording:
   (downloaded into .galcode/browser on first use, never at npm install time).
   --browser-url (or GALCODE_RECORD_BROWSER_URL) uses Chrome via local DevTools.
   This supports Android Chrome over adb on the same device (24 fps by default).
+  --resolution sets stage pixel density on the deterministic drivers (default
+  0.5 = quarter pixels, layout unchanged); use --resolution 1 on hardware GPUs.
   If no --url is provided, Galcode auto-starts the local WebGAL preview and
   records that page. --duration defaults to the compiled story timeline; add
   --record to make/yolo flows to record right after compiling. BGM from

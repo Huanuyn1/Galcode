@@ -10,7 +10,8 @@ import {
   setVirtualClockScale,
   probePageCubismCore,
   assertWebGLStage,
-  watchWebGLStage
+  watchWebGLStage,
+  installRenderResolution
 } from "./webgal-page.mjs";
 import { live2dCoreMismatchWarning } from "../live2d-compat.mjs";
 import { createRecorderPage } from "./browser.mjs";
@@ -49,6 +50,7 @@ export async function recordDeterministic({
   autoAdvanceSec = 4,
   requiredMocVersion = 0,
   stopOnTitle = false,
+  resolution = 1,
   shouldStop = () => false,
   log = () => {}
 } = {}) {
@@ -100,6 +102,11 @@ export async function recordDeterministic({
     if (process.env.GALCODE_NO_VIRTUAL_CLOCK !== "1") {
       await installVirtualClock(page, frameMs);
     }
+    // Same pixel-density patch as the vt-policy driver: --resolution applies
+    // to BOTH deterministic drivers, not just the external-clock fallback.
+    // The rAF poll inside runs on the beginFrame-pumped clock.
+    const scaled = await installRenderResolution(page, resolution);
+    if (scaled) log(`Deterministic: rendering the stage at ${resolution}x pixel density (logical layout unchanged)`);
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
 
     // LANGUAGE SELECT screen: pump + click loop (DOM probes work between

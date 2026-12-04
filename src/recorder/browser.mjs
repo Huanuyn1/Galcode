@@ -311,7 +311,15 @@ export async function probeBrowserCapabilities(executablePath, { launchImpl } = 
       const page = await createRecorderPage(browser);
       const session = await page.createCDPSession();
       await session.send("HeadlessExperimental.beginFrame", { noDisplayUpdates: true });
-      const webgl = await probeWebGLCapability(browser).catch((error) => ({ ok: true, skipped: String(error?.message || error) }));
+      // A probe that cannot even run (tab crashed, CDP session died) proves
+      // NOTHING about rasterization. Treating it as "skipped but OK" would
+      // wave a dead GPU backend through and record a white video — the exact
+      // failure this probe exists to prevent. Fail it as a backend problem so
+      // the Mesa fallback engages instead.
+      const webgl = await probeWebGLCapability(browser).catch((error) => ({
+        ok: false,
+        reason: `raster probe could not run: ${String(error?.message || error)}`
+      }));
       if (webgl.ok === false) {
         const error = new Error(`WebGL is not usable: ${webgl.reason}`);
         // Tag it: a dead rasterizer means "try another GPU backend", not
@@ -451,8 +459,10 @@ export async function ensureRecorderBrowser(options = {}) {
   const manifest = await readManifest(cacheDir);
 
   // A host that needed Mesa last time must not re-learn it by failing a probe
-  // (or a whole recording) on every run.
-  if (manifest?.gpuBackend === "mesa" && gpuPreference() !== "mesa") setGpuPreference("mesa");
+  // (or a whole recording) on every run. An explicit GALCODE_GPU always wins:
+  // the user is deliberately forcing a backend (e.g. to re-test SwiftShader),
+  // and silently overriding that would make the flag useless for debugging.
+  if (manifest?.gpuBackend === "mesa" && !process.env.GALCODE_GPU && gpuPreference() !== "mesa") setGpuPreference("mesa");
 
   let firstError;
   try {
@@ -464,7 +474,9 @@ export async function ensureRecorderBrowser(options = {}) {
 
   // The bundled SwiftShader rasterizer is dead on this host. If a system Mesa
   // stack exists, rerun setup against it instead of failing the whole record.
-  if (gpuPreference() !== "mesa" && hasMesa) {
+  // ONLY GPU-backend failures qualify: retrying a download/network error on
+  // Mesa would just run the same failing install a second time.
+  if (firstError?.gpuBackendFailure && gpuPreference() !== "mesa" && hasMesa) {
     log?.("SwiftShader cannot rasterize WebGL here; retrying with the system Mesa (llvmpipe) backend…");
     setGpuPreference("mesa");
     try {
@@ -537,6 +549,14 @@ async function ensureRecorderBrowserOnCurrentBackend({ cacheDir = recorderCacheD
     if (probeResult.ok) {
       log?.(`Recorder browser ready: ${executablePath}${probeResult.noSandbox ? " (no-sandbox mode)" : ""}`);
       return { executablePath, buildId: PINNED_CHROME_BUILD, repaired: attempt > 0 || Boolean(manifest), needsNoSandbox: Boolean(probeResult.noSandbox), deterministicDriver: manifest?.deterministicDriver || null };
+    }
+    // Same rule as the in-place probe above: a dead GPU backend is not a
+    // corrupt download. Surface it immediately (tagged) so the outer Mesa
+    // fallback can take over, instead of re-downloading the same 274 MB.
+    if (probeResult.gpuBackendFailure) {
+      const error = new Error(`chrome-headless-shell failed capability probe: ${probeResult.error}`);
+      error.gpuBackendFailure = true;
+      throw error;
     }
     lastError = new Error(`chrome-headless-shell failed capability probe: ${probeResult.error}`);
   }

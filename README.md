@@ -213,13 +213,41 @@ macOS 的 realtime/vt-policy 链默认尝试 ANGLE Metal 硬件渲染，启动�
 
 纯 CPU 光栅化是填充率瓶颈：WebGAL 舞台默认 2560×1440，输出 1280×720，等于每帧光栅化 4 倍于成片的像素。三处改动都针对这个瓶颈，行为对构图**完全无影响**（舞台布局仍是 2560×1440 逻辑坐标，`#app` 照旧按 CSS 缩放）：
 
-- **像素密度**：录制时把 PIXI renderer 的 `resolution` 降到 0.5（四分之一像素），用 `--resolution` 覆盖，`--resolution 1` 恢复原生。WebGAL 的 `PIXI.Application` 没有开 `autoDensity`，所以 `resolution` 只改后备缓冲、元素固有尺寸会跟着变小，而舞台又不是靠 CSS 拉伸的——只降 `resolution` 会让画面缩到左上角四分之一。实现改为修补 `PIXI.Renderer.prototype.resize`：每次 resize 时设好 `resolution`，并把 `view.style.width/height` 钉回逻辑尺寸（2560×1440），因此像素密度下降但构图和显示尺寸完全不变。不改 vendor 源码、不改 `config.txt`。
+- **像素密度**：录制时把 PIXI renderer 的 `resolution` 降到 0.5（四分之一像素），用 `--resolution` 覆盖，`--resolution 1` 恢复原生。beginFrame 与 vt-policy 两个 deterministic 驱动都会应用（realtime 模式不应用）。WebGAL 的 `PIXI.Application` 没有开 `autoDensity`，所以 `resolution` 只改后备缓冲、元素固有尺寸会跟着变小，而舞台又不是靠 CSS 拉伸的——只降 `resolution` 会让画面缩到左上角四分之一。实现改为修补 `PIXI.Renderer.prototype.resize`：每次 resize 时设好 `resolution`，并把 `view.style.width/height` 钉回逻辑尺寸（2560×1440），因此像素密度下降但构图和显示尺寸完全不变。不改 vendor 源码、不改 `config.txt`。
 - **帧均匀性**：vt-policy 的 screencast 在 `frameMs × 4` 内没等到新帧时沿用上一张图（成片表现为卡一下），并把次数记进 `staleFallbacks`；连续 stale 超过 `GALCODE_VT_STALE_LIMIT`（默认 12）则整体切到纯截图路径。**不要**在 screencast 活跃时再调 `Page.captureScreenshot` 补枪——两条读回路径并发会直接弄丢 Mesa 上下文。
 - **写盘流水线**：主循环不再「渲染 → 截图 → 写 ffmpeg」三段串行，改为有界队列（默认 4 帧，`GALCODE_WRITE_WINDOW` 可调），让第 N 帧的 ffmpeg 写入与第 N+1 帧的渲染重叠。队列有界所以内存不涨，写入按序单链消费所以帧序不乱。
 
 慢机器上如果 stale 次数明显偏高（`GALCODE_RECORD_PROFILE=1` 时日志会打印 `stale=`），说明单帧渲染已经超过 screencast 窗口。
 
 **偶发丢上下文会自动重试**：llvmpipe 上录制的头几帧里，WebGL 上下文偶尔会被 GPU 进程丢掉（实测 8 次里 1–2 次），报 `The WebGAL stage lost its WebGL context`。这类失败不是缓慢损坏——同样的片重跑一次就好——所以 `recordProject` 会关掉旧浏览器、从第 0 帧重录，最多 3 次；每次重试都会先删掉半成品输出，绝不会把两次录制的帧拼在一起。
+
+### Android / 手机端：用本机 Chrome 的硬件 GPU 录制（--browser-url）
+
+手机 proot 容器里的 headless-shell **摸不到 Android 的 GPU 驱动**（Adreno / Mali 的 userspace driver 在 Android 系统侧），所以容器里只有 SwiftShader / llvmpipe 两条软件路径，350ms+/帧就是天花板。想让高通 / 联发科的 GPU 出工，正路是**借本机 Android Chrome 渲染、CDP 取帧**：`--browser-url` 让 Galcode 连上一个已经在跑的 Chrome，而不是自己启动 headless-shell。
+
+```bash
+# 1. 手机开开发者选项 + 无线调试（Android 11+），在 Termux 里配对本机 adb：
+adb pair localhost:<配对端口>
+adb connect localhost:<连接端口>
+# 2. 把 Android Chrome 的 DevTools socket 转发到本机 9222：
+adb forward tcp:9222 localabstract:chrome_devtools_remote
+# 3. 打开 Android Chrome（任意页面），保持它在前台、屏幕常亮。
+# 4. 在 proot 容器里录制（也可以设 GALCODE_RECORD_BROWSER_URL 省掉这个参数）：
+galcode record outputs/<作品名>/build --browser-url http://127.0.0.1:9222 --resolution 1
+```
+
+连接模式下的行为差异（都是自动的，不用手工配）：
+
+- 录制前先用 `probeRecorderRaster` **真画一个三角形并截图回读**，验证 GPU 通路和「tab 在前台」这两个前提；`galcode browser probe --browser-url http://127.0.0.1:9222` 可单独做这项检查。
+- 强制走 vt-policy 驱动 + 同步 `Page.captureScreenshot`（connected Chrome 不开 begin-frame 控制），默认 fps 降为 24。
+- 不下载、不启动 headless-shell；结束时只 `disconnect`，**不会关掉用户的 Chrome**。
+- tab 在默认（持久）BrowserContext 里创建，避开 Android Chrome 秒删 incognito 页导致的 `Target closed`。
+- 只接受 loopback 地址（127.0.0.1 / localhost / [::1]），防止把 CDP 端口暴露到局域网。
+
+两个手机端特有的注意点：
+
+- **切后台或息屏会失败**：Chrome 停止绘制后 3 秒即报错（`Chrome stopped painting…`）。录长片前把屏幕超时调长，别让系统自动锁屏。
+- **编码仍是 x264 软编**：proot 的 glibc 环境加载不了 Android 的 MediaCodec。GPU 化之后 720p24 veryfast 软编在手机 SoC 上够用，硬编留作后续优化。GPU 上建议 `--resolution 1` 恢复原生像素密度（MCP `galcode_render_video` 对应参数 `resolution` / `browserUrl`）。
 
 Live2D 运行时补丁：预览/录制启动时会幂等地给 `pixi-live2d-display-webgal` 打两个补丁——(1) `CubismModel` 不再缓存参数/部件的 TypedArray 视图（asm.js 堆增长会换掉底层 ArrayBuffer，缓存视图会静默失效、模型冻在默认姿态）；(2) `live2dcubismcore.min.js` 初始堆 16MB → 256MB（加载期不再触发堆增长）。若自行更新这两个依赖需确认补丁仍适用（`galcode doctor`/preview 日志会提示）。
 

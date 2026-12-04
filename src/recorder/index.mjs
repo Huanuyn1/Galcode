@@ -224,11 +224,18 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
     const outStat = fssync.statSync(recording, { throwIfNoEntry: false });
     if (!outStat || outStat.size === 0) throw new Error(`Recording produced no output: ${out}`);
 
-    const mix = await mixBgm(projectDir, recording, {
+    // The silent take is the expensive artifact here — on software rendering
+    // it can represent hours of work. mixBgm already absorbs its own ffmpeg
+    // failures; this guard ensures NO mix error can ever cost the dry take:
+    // the recording still lands at `out`, just without the soundtrack.
+    const mix = await (deps.mixBgm || mixBgm)(projectDir, recording, {
       ffmpeg: ffmpegCommand,
       noBgm: flags.noBgm,
       log,
       warn: (line) => console.warn(line)
+    }).catch((error) => {
+      console.warn(`BGM mixing failed unexpectedly; keeping the unmixed recording: ${error?.message || error}`);
+      return { mixed: false, reason: "mix-error", error: String(error?.message || error) };
     });
     await fs.rename(recording, out);
     log(`Recorded ${out} (${outStat.size} bytes${mix.mixed ? `, BGM mixed: ${mix.tracks} track(s)` : ""})`);

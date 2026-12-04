@@ -607,6 +607,7 @@ function toolDefinitions() {
           height: { type: "number", description: "Video height. Defaults to 720." },
           mode: { type: "string", enum: ["realtime", "deterministic"], description: "Capture mode. deterministic (default, recommended) advances a virtual frame clock. realtime captures on the wall clock and can stutter under load." },
           browserUrl: { type: "string", description: "Connect to a local Chrome DevTools endpoint such as http://127.0.0.1:9222 for native Android Chrome over adb. Defaults to GALCODE_RECORD_BROWSER_URL when configured." },
+          resolution: { type: "number", description: "Stage pixel density (0.25–1). Defaults to 0.5 (quarter pixels, identical layout) on the virtual-clock drivers; pass 1 for native density on hardware GPUs such as Android Chrome." },
           noBgm: { type: "boolean", description: "Skip the BGM post-mix step." }
         }
       }
@@ -961,6 +962,7 @@ export async function renderVideoTool(args) {
   if (args.height) commandArgs.push("--height", String(args.height));
   if (mode) commandArgs.push("--mode", mode);
   if (browserUrl) commandArgs.push("--browser-url", browserUrl);
+  if (args.resolution) commandArgs.push("--resolution", String(args.resolution));
   if (args.noBgm) commandArgs.push("--no-bgm");
 
   const job = {

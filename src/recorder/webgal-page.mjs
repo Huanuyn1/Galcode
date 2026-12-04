@@ -208,6 +208,83 @@ export async function probeWebGLContext(page) {
   }).catch((error) => ({ status: "error", error: String(error).slice(0, 120) }));
 }
 
+// Shrink the WebGL backbuffer without touching the layout. WebGAL lays the
+// stage out at a fixed logical size (2560x1440 by default) and `#app` is
+// scaled by CSS (`App.tsx` resize()), so canvas pixel density and composition
+// are independent: `renderer.resolution = 0.5` renders a quarter of the
+// pixels and every sprite still lands on the same logical coordinate.
+//
+// PIXI 6 has `autoDensity: false` by default, so `resolution` only changes the
+// backbuffer; the element's intrinsic size follows it. The canvas is NOT
+// stretched by CSS, so lowering the backbuffer alone would shrink the picture
+// into the top-left quarter of the stage. The display size therefore has to
+// be pinned back to the logical size on every resize, which is what the wrapper
+// below does.
+//
+// `resolution` must be assigned before `resize()` recomputes `view.width` and
+// `view.height`, and WebGAL calls `renderer.resize()` itself right after
+// creating the app, so patching the prototype is the only way to cover both.
+// The poll below stops as soon as the scale sticks; it exists because the app
+// is assigned to `window.__PIXI_APP__` before its screen has a size.
+//
+// Shared by both deterministic drivers (beginFrame and vt-policy): the rAF
+// poll runs on whichever frame clock the driver pumps.
+export async function installRenderResolution(page, resolution) {
+  const value = Number(resolution);
+  if (!Number.isFinite(value) || value <= 0 || value >= 1) return false;
+  await page.evaluateOnNewDocument((scale) => {
+    // PIXI 6 has `autoDensity: false`, so `resolution` only changes the
+    // backbuffer and the element's intrinsic size follows it. The stage is not
+    // CSS-stretched, so the display size has to be pinned back to the logical
+    // size after every resize or the picture collapses into the top-left
+    // quarter. Patch `Renderer.prototype.resize` instead of trapping
+    // `window.__PIXI_APP__`: WebGAL creates the app before any hook can observe
+    // the assignment, and the prototype patch covers every renderer instance.
+    const patchRenderer = () => {
+      const Renderer = window.PIXI?.Renderer;
+      const proto = Renderer?.prototype;
+      if (!proto || typeof proto.resize !== "function") return false;
+      if (proto.__galcodeResolutionPatched === scale) return true;
+      const originalResize = proto.resize;
+      proto.__galcodeResolutionPatched = scale;
+      proto.resize = function (width, height, ...rest) {
+        this.resolution = scale;
+        const result = originalResize.call(this, width, height, ...rest);
+        const view = this.view;
+        if (view?.style) {
+          view.style.width = `${width}px`;
+          view.style.height = `${height}px`;
+        }
+        return result;
+      };
+      return true;
+    };
+    const applyNow = () => {
+      const renderer = window.__PIXI_APP__?.renderer;
+      if (!renderer) return false;
+      const logicalWidth = renderer.screen?.width || 0;
+      const logicalHeight = renderer.screen?.height || 0;
+      if (!logicalWidth || !logicalHeight) return false;
+      if (renderer.resolution === scale) return true;
+      renderer.resize(logicalWidth, logicalHeight);
+      return renderer.resolution === scale;
+    };
+    const tick = () => {
+      patchRenderer();
+      if (applyNow()) return;
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(tick);
+      else setTimeout(tick, 50);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(tick);
+    else setTimeout(tick, 50);
+    window.__galcodeApplyRenderResolution = () => {
+      patchRenderer();
+      return applyNow();
+    };
+  }, value);
+  return true;
+}
+
 export async function watchWebGLStage(page) {
   await page.evaluate(() => {
     document.addEventListener("webglcontextlost", (event) => {
