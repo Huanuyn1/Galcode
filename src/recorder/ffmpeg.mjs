@@ -149,6 +149,29 @@ export async function probeMediaSeconds(file, ffprobe = "ffprobe") {
   }
 }
 
+// Channel count of a media file's first audio stream (0 when absent). The BGM
+// mix uses it to build a silent anchor track that matches the soundtrack, so a
+// stereo track is not downmixed to mono and a mono one is not upmixed.
+export async function probeAudioChannels(file, ffprobe = "ffprobe") {
+  try {
+    const text = await new Promise((resolve, reject) => {
+      const child = spawn(ffprobe, [
+        "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
+        "-of", "csv=p=0", file
+      ], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      let out = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => { out += chunk; });
+      child.on("error", reject);
+      child.on("exit", (code) => (code === 0 ? resolve(out) : reject(new Error(`ffprobe exited with ${code}`))));
+    });
+    const channels = Number.parseInt(text.trim(), 10);
+    return Number.isFinite(channels) && channels > 0 ? channels : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export async function statFileSize(file) {
   const stat = await fs.stat(path.resolve(file)).catch(() => null);
   return stat?.size || 0;

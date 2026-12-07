@@ -18,6 +18,12 @@
 - `vt-policy.mjs` 的 `installExternalFrameClock` 现在会在每帧 rAF drain 之后、`waitForPaint` 之前，把当前所有 `TextDelayShow` 动画的 `currentTime` 对齐到虚拟时钟（首次见到某个 animation 时先 `pause()`）。定位字符 span 用的是四个选择器并列——WebGAL 的 CSS Modules 会把可读类名哈希成 `css-18lms89`，真正留在 DOM 里的字面量只有手写的 `Textelement_start`（**大写 T**），只用 `[class*='textElement']` 会零命中，同步逻辑等于没启用。
 - 字幕批次判定改为**动画对象身份**（`WeakSet` 记录本批的 animation 对象）：原先用 `textContent + startTime` 拼字符串 key，重建同一句文本时会被误判成同一批、继承旧起点，慢机上出现跳变。
 
+### 录制（BGM 后混）
+
+- 场景级 BGM 现在能在录制结束后自动混入，且**不重编码视频**（`-c:v copy`）：`compileStory` 用同一批事件既产出 WebGAL 的 `bgm:` 指令、又产出 `story.bgm[]` 时间表（新增 `src/bgm-timeline.mjs`），两者不会漂移；`bgm:none` 与 `stop: true` 都记为停播点，同一文件停后再播是两条独立条目。
+- `mix-bgm.mjs` 修了两处错误：源内偏移（`atrim`）与成片时间轴入场（`adelay`）此前混为一谈，导致 BGM 从第 0 秒就铺满；`amix` 默认按输入数量归一化并在最短输入结束时截断，导致后半段无声。现在每轨 `atrim` 取源内区间、`adelay` 放入场时间、`apad` 补到全长，`amix=...:normalize=0:dropout_transition=0`，末尾再按成片时长精确裁齐。
+- 编译产物里的 BGM 引用改为工程相对路径（`game/bgm/<name>`），不再把宿主机绝对路径写进 `story.json`，编译目录拷到别的设备仍然有效。
+
 
 ## [1.2.0] — 2026-12-02
 
