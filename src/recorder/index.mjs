@@ -2,7 +2,8 @@ import fs from "node:fs/promises";
 import fssync from "node:fs";
 import path from "node:path";
 import { killChildTree } from "../proc.mjs";
-import { ensureRecorderBrowser, launchRecorderBrowser, closeBrowserTree, markRecorderQuirks, resolveRecorderBrowserUrl, connectRecorderBrowser, probeRecorderRaster } from "./browser.mjs";
+import { ensureRecorderBrowser, launchRecorderBrowser, closeBrowserTree, markRecorderQuirks, resolveRecorderBrowserUrl, connectRecorderBrowser, probeRecorderRaster, backendRequiresHardware, readRecorderRenderer } from "./browser.mjs";
+import { isHardwareRenderer } from "./turnip.mjs";
 import { assertFfmpegAvailable } from "./ffmpeg.mjs";
 import { recordRealtime } from "./realtime.mjs";
 import { recordDeterministic } from "./deterministic.mjs";
@@ -181,6 +182,17 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
           log(`Chrome WebGL capture verified: ${renderer}`);
         } else {
           browser = await launch({ executablePath, mode: vt ? "realtime" : mode, width, height, noSandbox });
+          // A requested hardware backend that silently degrades to SwiftShader
+          // would still produce a correct-looking recording at software speed.
+          // Verify the renderer string once, before spending minutes on frames.
+          if (backendRequiresHardware()) {
+            const renderer = await (deps.readRenderer || readRecorderRenderer)(browser);
+            if (!isHardwareRenderer(renderer)) {
+              throw new Error(`GALCODE_GPU=turnip 但 ANGLE 退回了软件渲染（renderer: ${renderer || "unknown"}）。` +
+                "通常是 GPU 子进程起不来或 KGSL 设备节点不可用。");
+            }
+            log(`Hardware renderer verified: ${renderer}`);
+          }
         }
         profile(`browser-launch:${driver}`, driverStarted);
         const record = vt

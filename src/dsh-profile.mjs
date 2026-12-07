@@ -561,6 +561,12 @@ export async function doctorDsh(options = {}) {
   const recorderBrowser = await recorderBrowserStatus();
   push("Recorder browser (chrome-headless-shell)", recorderBrowser.detail, recorderBrowser.ok, true);
 
+  // The in-container hardware path: Turnip + KGSL lets the bundled headless
+  // browser render on the phone's own GPU, so recording does not need the
+  // adb/CDP detour above. Reported separately because it needs its own driver.
+  const turnip = await probeTurnipBackend();
+  push("Hardware GPU (GALCODE_GPU=turnip)", turnip.detail, turnip.ok, true);
+
   console.log("Galcode Doctor");
   console.log(`Root: ${PACKAGE_ROOT}`);
   for (const row of rows) {
@@ -589,6 +595,18 @@ function probeCommand(command, args) {
     child.on("error", () => resolve(""));
     child.on("exit", (code) => resolve(code === 0 ? text.split(/\r?\n/)[0] || command : ""));
   });
+}
+
+// Summarize the in-container Turnip path for `galcode doctor`. Read-only: it
+// stats the ICD, opens /dev/kgsl-3d0 once, and never launches a browser.
+async function probeTurnipBackend() {
+  try {
+    const { describeTurnipBackend, turnipBackendAvailable } = await import("./recorder/turnip.mjs");
+    const detail = describeTurnipBackend();
+    return { ok: turnipBackendAvailable(), detail };
+  } catch (error) {
+    return { ok: false, detail: `check failed: ${String(error?.message || error)}` };
+  }
 }
 
 function run(command, args, options = {}) {

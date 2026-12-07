@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { install as installBrowser, computeExecutablePath, detectBrowserPlatform, Browser as BrowserKind } from "@puppeteer/browsers";
 import puppeteer from "puppeteer-core";
 import { killChildTree } from "../proc.mjs";
+import { turnipBackendArgs, turnipBackendEnv, turnipBackendAvailable, isHardwareRenderer } from "./turnip.mjs";
 
 // Browser runtime management for `galcode record` (issue-#2 lessons applied):
 // "installed" means three things, not one — a manifest of the binary AND its
@@ -55,6 +56,31 @@ export async function createRecorderPage(browser) {
 
 // Test the full route, including a draw call and the pixels returned by CDP.
 // A WebGL context that can only clear the framebuffer is insufficient.
+// True when the selected backend is supposed to end up on real hardware.
+// Only the Turnip path makes that promise; every other backend is software.
+export function backendRequiresHardware(env = process.env) {
+  return turnipRequested(env);
+}
+
+// Cheap renderer-string read (no draw, no screenshot). The Turnip path uses
+// this to prove ANGLE really landed on Adreno: every launch flag can be correct
+// while the GPU process still silently degrades to SwiftShader, and a recording
+// that looks fine at 10x the cost is worse than a loud failure.
+export async function readRecorderRenderer(browser) {
+  const page = await createRecorderPage(browser);
+  try {
+    return await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+      if (!gl) return "";
+      const info = gl.getExtension("WEBGL_debug_renderer_info");
+      return gl.getParameter(info?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER);
+    });
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
 export async function probeRecorderRaster(browser) {
   const page = await createRecorderPage(browser);
   try {
@@ -122,6 +148,14 @@ function gpuPreference(env = process.env) {
   return gpuOverride || String(env.GALCODE_GPU || "auto").toLowerCase();
 }
 
+// `GALCODE_GPU=turnip` selects the Android hardware path (KGSL + Turnip Vulkan).
+// It is never chosen automatically: a working-looking Turnip install can still
+// fall back to SwiftShader inside ANGLE, so the caller opts in and the renderer
+// string is verified after launch instead of assumed.
+function turnipRequested(env = process.env) {
+  return gpuPreference(env) === "turnip";
+}
+
 // Recording can discover mid-run that the bundled SwiftShader rasterizer is
 // unusable on this host (context lost on the first draw, or the GPU process
 // dies). `setGpuPreference("mesa")` flips the next launch onto the Mesa
@@ -185,7 +219,7 @@ export function mesaBackendEnv(env = process.env) {
 
 function realtimeAccelerationArgs(env = process.env, platform = process.platform) {
   const preference = gpuPreference(env);
-  if (["swiftshader", "software", "off", "mesa"].includes(preference)) return [];
+  if (["swiftshader", "software", "off", "mesa", "turnip"].includes(preference)) return [];
   if (preference === "metal" || (preference === "auto" && platform === "darwin")) {
     return ["--use-angle=metal", "--enable-gpu"];
   }
@@ -195,6 +229,7 @@ function realtimeAccelerationArgs(env = process.env, platform = process.platform
 // Base launch flags shared by realtime and deterministic recording. These are
 // the WebGAL-proven Electron switches ported to plain Chromium.
 function baseLaunchArgs({ width, height, acceleration = true }) {
+  const turnip = turnipRequested();
   const mesa = gpuPreference() === "mesa";
   return [
     "--disable-background-timer-throttling",
@@ -202,7 +237,7 @@ function baseLaunchArgs({ width, height, acceleration = true }) {
     "--disable-backgrounding-occluded-windows",
     "--autoplay-policy=no-user-gesture-required",
     "--force-device-scale-factor=1",
-    ...(mesa ? mesaBackendArgs() : ["--enable-unsafe-swiftshader"]),
+    ...(turnip ? turnipBackendArgs() : mesa ? mesaBackendArgs() : ["--enable-unsafe-swiftshader"]),
     ...(acceleration ? realtimeAccelerationArgs() : []),
     `--window-size=${width},${height}`,
     "--hide-scrollbars"
@@ -234,7 +269,7 @@ export function launchArgsForMode(mode, { width, height, acceleration = true } =
 }
 
 async function defaultLaunch(executablePath, args, { noSandbox = false } = {}) {
-  const backendEnv = mesaBackendEnv();
+  const backendEnv = turnipRequested() ? turnipBackendEnv() : mesaBackendEnv();
   const launchOptions = {
     executablePath,
     headless: "shell",
@@ -455,6 +490,16 @@ async function snapshotInstall(cacheDir, executablePath, probe) {
 // injectable so tests stay hermetic.
 export async function ensureRecorderBrowser(options = {}) {
   const { cacheDir = recorderCacheDir(), log = () => {}, probeImpl, launchImpl, mesaAvailable } = options;
+  // An explicit Turnip request must fail loudly when the host cannot honour it.
+  // Silently recording on SwiftShader would "work" — and take 10x longer than
+  // the user asked for, which is exactly the bug this backend exists to avoid.
+  if (turnipRequested() && !turnipBackendAvailable()) {
+    throw new Error(
+      "GALCODE_GPU=turnip 但本机没有可用的硬件 GPU 后端：" +
+      "需要 KGSL 版 Mesa Vulkan 驱动（GALCODE_TURNIP_ICD 指向 freedreno_kgsl.json）" +
+      "且 /dev/kgsl-3d0 可打开。改用 GALCODE_GPU=mesa 或去掉该变量走软件渲染。"
+    );
+  }
   const hasMesa = mesaAvailable ?? mesaBackendAvailable();
   const manifest = await readManifest(cacheDir);
 

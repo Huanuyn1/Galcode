@@ -258,7 +258,7 @@ sudo apt-get install -y libnss3 libnspr4    # Debian / Ubuntu
   - 用 `--use-angle=gl-egl` 而不是 `gl`：后者要走 GLX、需要 X server（`DISPLAY`），前者可以 surfaceless 跑，不需要 Xvfb。
   - 必须设 `GALLIVM_PERF=nopt`：llvmpipe 的 LLVM JIT 在 aarch64 上会生成 SVE 指令（`index z1.s, #0, #1`），不支持的 CPU 直接 `SIGILL`；关掉优化 pass 退回基线 NEON 才稳。另外还需要 `--disable-gpu-compositing`，否则合成器那一步仍会丢上下文。
 
-- 显式控制后端：`GALCODE_GPU=mesa` 强制走 Mesa；`GALCODE_GPU=swiftshader|software|off` 强制关掉硬件加速路径；不设等于 `auto`（先试 SwiftShader，不行换 Mesa）。
+- 显式控制后端：`GALCODE_GPU=mesa` 强制走 Mesa；`GALCODE_GPU=turnip` 走手机硬件 GPU（见下一节）；`GALCODE_GPU=swiftshader|software|off` 强制关掉硬件加速路径；不设等于 `auto`（先试 SwiftShader，不行换 Mesa）。
 - 两者都不可用时，录制会**明确报错停止**，而不是产出一段看起来成功、实际全白的 mp4。
 
 macOS 的 realtime/vt-policy 链默认尝试 ANGLE Metal 硬件渲染，启动失败自动回退软件渲染；可用 `GALCODE_GPU=swiftshader` 强制关闭硬件加速，或用 `GALCODE_GPU=metal` 显式指定。设置 `GALCODE_RECORD_PROFILE=1` 会在日志中输出初始化、tick、CDP 帧采集、base64 解码和 ffmpeg 写入的分阶段耗时。
@@ -274,6 +274,28 @@ macOS 的 realtime/vt-policy 链默认尝试 ANGLE Metal 硬件渲染，启动�
 慢机器上如果 stale 次数明显偏高（`GALCODE_RECORD_PROFILE=1` 时日志会打印 `stale=`），说明单帧渲染已经超过 screencast 窗口。
 
 **偶发丢上下文会自动重试**：llvmpipe 上录制的头几帧里，WebGL 上下文偶尔会被 GPU 进程丢掉（实测 8 次里 1–2 次），报 `The WebGAL stage lost its WebGL context`。这类失败不是缓慢损坏——同样的片重跑一次就好——所以 `recordProject` 会关掉旧浏览器、从第 0 帧重录，最多 3 次；每次重试都会先删掉半成品输出，绝不会把两次录制的帧拼在一起。
+
+### Android / 手机端：容器内 Turnip + KGSL 硬件 GPU（GALCODE_GPU=turnip）
+
+手机 proot 容器里的 headless-shell **可以**直接跑在 Adreno / Mali 上。早先认为不行，是因为「Adreno 的 userspace driver 在 Android 系统侧」这个判断只对了一半——真正卡住的是两件事：
+
+1. 容器里的 `/dev/kgsl-3d0` 被替换成了自指符号链接，`open()` 拿不到真设备；
+2. 系统自带的 `libvulkan_freedreno.so` 只编了 DRM 后端（`tu_knl_drm` / `tu_knl_drm_msm`），没有 KGSL 后端，所以即使有设备节点也接不上。
+
+两个都解决之后，Chrome 的 ANGLE 就能在 Vulkan 上跑 Turnip：
+
+```bash
+# KGSL 版 Mesa Vulkan 驱动（与容器 glibc 2.39 对齐的 Ubuntu 构建，不是给 Android App 用的包）
+export GALCODE_TURNIP_ICD=/path/to/icd/freedreno_kgsl.json
+galcode doctor                            # 看 "Hardware GPU (GALCODE_GPU=turnip)" 一行
+GALCODE_GPU=turnip galcode record <projectDir> --resolution 1
+```
+
+- `GALCODE_TURNIP_ICD` 也可省略，Galcode 会在 `/root/workspace/turnip-kgsl/icd/`、`/usr/local/share/vulkan/icd.d/`、`~/.local/share/vulkan/icd.d/` 下找 `freedreno_kgsl.json`。
+- 只覆盖 `VK_DRIVER_FILES` 这一个环境变量，系统 ICD 目录原样保留，进程退出即失效。
+- Chrome 参数只要 `--use-angle=vulkan --in-process-gpu`；**`--in-process-gpu` 是必须的**——独立 GPU 子进程在 proot 下会因 seccomp/namespace 缺失 `exit_code=7` 反复崩溃，ANGLE 随后静默退回 SwiftShader。
+- `GALCODE_GPU=turnip` 是显式 opt-in，不会被自动选中；开录前会读一次 renderer 字符串，不是 `Turnip/Adreno` 就直接报错，不会花几分钟渲完才发现跑在软件上。
+- 实测（240 帧，Adreno 750）：0.5x 密度 16.7s（软件 33.5s），原生 1x 12.0s（软件 50.3s）。**上硬件后不要再用 `--resolution 0.5` 省时间**，原生分辨率反而更快。
 
 ### Android / 手机端：用本机 Chrome 的硬件 GPU 录制（--browser-url）
 
