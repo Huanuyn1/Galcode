@@ -84,6 +84,97 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
     window.clearTimeout = (id) => timers.delete(id);
     window.clearInterval = (id) => timers.delete(id);
 
+    // --- deterministic per-character text fade-in -------------------------
+    // WebGAL renders one <span> per character, each with its own
+    // `animation: TextDelayShow ...` plus an inline animationDelay. The CSS
+    // animation therefore advances on real wall-clock time. We pin
+    // animation.currentTime to "virtual time since THIS batch's animation
+    // started" and let the browser apply animationDelay itself (never subtract
+    // it twice).
+    const TEXT_ANIMATION_NAME = "TextDelayShow";
+    let textBatch = null; // { startMs, animations: WeakSet }
+
+    // Scoped to the textbox: querying every node each frame would be far too
+    // expensive on a live game page.
+    //
+    // The class names below are the ones that actually reach the DOM. WebGAL
+    // styles the spans through CSS Modules / emotion, so the readable name
+    // `TextBox_textElement_start` is usually replaced by a generated hash
+    // (`css-18lms89`). What stays literal is the marker suffix
+    // `Textelement_start`, which IMSSTextbox.tsx and StandardTextbox.tsx append
+    // by hand. Note the capital T: a case-sensitive `[class*='textElement']`
+    // matches nothing, which silently disabled the whole sync.
+    const TEXT_SELECTOR = [
+      ".Textelement_start",
+      ".TextBox_textElement_start",
+      "[class*='Textelement']",
+      "[class*='textElement']"
+    ].join(", ");
+
+    function collectTextAnimations() {
+      const found = [];
+      const elements = document.querySelectorAll(TEXT_SELECTOR);
+      for (const element of elements) {
+        let animations;
+        try {
+          animations = element.getAnimations ? element.getAnimations() : [];
+        } catch {
+          continue;
+        }
+        for (const animation of animations) {
+          if (animation.animationName && animation.animationName !== TEXT_ANIMATION_NAME) continue;
+          found.push({ element, animation });
+        }
+      }
+      return found;
+    }
+
+    // Object identity is the only reliable batch signal. WebGAL rebuilds the
+    // spans when the sentence changes, and a rebuilt <span> can carry the very
+    // same text and even the same animation startTime, so a key made of those
+    // strings would silently reuse the previous batch's virtual origin. The
+    // WeakSet of animation objects below is that identity check.
+
+    // A batch is "the same" as long as at least one of its animations is still
+    // on screen. WebGAL may append spans as the sentence types out, and that
+    // must not restart the fade for the characters already shown; only a
+    // rebuild (new animation objects, no overlap at all) starts a new origin.
+    function startsNewTextBatch(entries) {
+      if (!textBatch) return true;
+      for (const { animation } of entries) {
+        if (textBatch.animations.has(animation)) return false;
+      }
+      return true;
+    }
+
+    function syncTextAnimations(virtualNowMs) {
+      const entries = collectTextAnimations();
+      if (!entries.length) {
+        textBatch = null;
+        return;
+      }
+      if (startsNewTextBatch(entries)) {
+        // New batch: its own virtual origin is right now.
+        textBatch = { startMs: virtualNowMs, animations: new WeakSet() };
+      }
+      const elapsed = Math.max(0, virtualNowMs - textBatch.startMs);
+      for (const { animation } of entries) {
+        try {
+          if (!textBatch.animations.has(animation)) {
+            textBatch.animations.add(animation);
+            // Take the animation off the real clock before seeking it.
+            animation.pause();
+          }
+          // currentTime is measured from the animation's own start, which is
+          // exactly where animationDelay begins. The browser applies the delay
+          // itself, so it must not be subtracted here.
+          animation.currentTime = elapsed;
+        } catch {
+          // Non-CSS animations or detached nodes: leave them alone.
+        }
+      }
+    }
+
     window.__galcodeTickFrame = (waitForPaint) => {
       virtualMs += frameMs * clockScale;
       const stamp = perfBase + virtualMs;
@@ -165,6 +256,13 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
         s.total += realPerformanceNow() - tickStart;
         if (cbTime > s.max) s.max = cbTime;
       }
+      // Per-character text fade-ins are CSS animations, and CSS animations run
+      // on the REAL timeline — not the virtual clock. Without this, a fast host
+      // has every character fully faded in by the time the screenshot is taken
+      // while a slow host is still at opacity 0, for the exact same virtual
+      // frame. Drive each batch's animation from its own virtual start instead.
+      syncTextAnimations(virtualMs);
+
       if (waitForPaint) return window.__galcodeWaitForPaint();
     };
 

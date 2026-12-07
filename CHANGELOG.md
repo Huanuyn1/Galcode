@@ -12,6 +12,12 @@
 - 实测 240 帧：0.5x 密度 16.7s（llvmpipe 33.5s），原生 1x 12.0s（llvmpipe 50.3s）。硬件开原生比软件开 0.5x 还快，上硬件后不必再降分辨率。
 - README 与 `recording-on-android` skill 同步修正「容器内摸不到 Android GPU 驱动」的旧结论。
 
+### 录制（字幕与虚拟时钟同步）
+
+- 修复 `deterministic` 模式下字幕逐字淡入与画面不同步：WebGAL 的每个字是一个 `<span>`，靠 CSS `animation: TextDelayShow` + inline `animation-delay` 淡入，**CSS 动画走真实时间轴，不随虚拟帧时钟**。慢机上（llvmpipe 每帧真实耗时约为虚拟帧的 17 倍）字幕会超前十几倍，快机上几乎贴合——所以这不是 GPU 缺陷，而是虚拟时钟只接管了 rAF。
+- `vt-policy.mjs` 的 `installExternalFrameClock` 现在会在每帧 rAF drain 之后、`waitForPaint` 之前，把当前所有 `TextDelayShow` 动画的 `currentTime` 对齐到虚拟时钟（首次见到某个 animation 时先 `pause()`）。定位字符 span 用的是四个选择器并列——WebGAL 的 CSS Modules 会把可读类名哈希成 `css-18lms89`，真正留在 DOM 里的字面量只有手写的 `Textelement_start`（**大写 T**），只用 `[class*='textElement']` 会零命中，同步逻辑等于没启用。
+- 字幕批次判定改为**动画对象身份**（`WeakSet` 记录本批的 animation 对象）：原先用 `textContent + startTime` 拼字符串 key，重建同一句文本时会被误判成同一批、继承旧起点，慢机上出现跳变。
+
 
 ## [1.2.0] — 2026-12-02
 
