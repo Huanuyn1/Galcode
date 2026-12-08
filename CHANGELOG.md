@@ -4,9 +4,9 @@
 
 ### 录制（Android 硬件 GPU）
 
-- 新增 `GALCODE_GPU=turnip`：容器内 headless Chrome 直接跑手机 Adreno / Mali。此前认为 proot 容器摸不到 Android GPU，实测推翻——真正卡点是把 `/dev/kgsl-3d0` 换成了自指符号链接（`open()` 拿不到真设备），以及系统自带的 `libvulkan_freedreno.so` 只编了 DRM 后端、没有 KGSL 后端。两处都绕过后 ANGLE 报 `ANGLE (Qualcomm, Vulkan 1.4.368 (Turnip Adreno (TM) 750), turnip Mesa driver)`。
+- 新增 `GALCODE_GPU=turnip`：已在一加 Ace 3 Pro（Adreno 750）的 DSH Go 容器内验证。需要容器能打开真正的 `/dev/kgsl-3d0`，并提供带 KGSL 后端的 Turnip 驱动；不代表支持 Mali 或所有 Android 设备。
 - 新增 `src/recorder/turnip.mjs`：解析 KGSL 版 Mesa Vulkan ICD（`GALCODE_TURNIP_ICD` 或内置候选路径）、真 `open()` 一次 `/dev/kgsl-3d0`（proot 下常见 stat 成功而 open 被拒）、生成最小 Chrome 参数集、判定 renderer 是否真在硬件上。只覆盖 `VK_DRIVER_FILES`，不碰系统 ICD 目录。
-- Chrome 参数只需 `--use-angle=vulkan --in-process-gpu`；`--in-process-gpu` 不可省——独立 GPU 子进程在 proot 下因 seccomp/namespace 缺失 `exit_code=7` 反复崩溃，ANGLE 会静默退回 SwiftShader。
+- Chrome 启动配置包含 `--use-angle=vulkan --in-process-gpu`；`--in-process-gpu` 不可省——独立 GPU 子进程在 proot 下因 seccomp/namespace 缺失 `exit_code=7` 反复崩溃，ANGLE 会静默退回 SwiftShader。
 - `GALCODE_GPU=turnip` 为显式 opt-in，不可用时立即报错而不是静默降级；开录前读一次 renderer 字符串，非硬件直接失败，避免几分钟后才发现跑在软件上。
 - `galcode doctor` 新增 `Hardware GPU (GALCODE_GPU=turnip)` 一行，区分「驱动缺失」与「设备节点打不开」两种故障。
 - 实测 240 帧：0.5x 密度 16.7s（llvmpipe 33.5s），原生 1x 12.0s（llvmpipe 50.3s）。硬件开原生比软件开 0.5x 还快，上硬件后不必再降分辨率。

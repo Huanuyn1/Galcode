@@ -182,9 +182,7 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
           log(`Chrome WebGL capture verified: ${renderer}`);
         } else {
           browser = await launch({ executablePath, mode: vt ? "realtime" : mode, width, height, noSandbox });
-          // A requested hardware backend that silently degrades to SwiftShader
-          // would still produce a correct-looking recording at software speed.
-          // Verify the renderer string once, before spending minutes on frames.
+          // 正式取帧前核实渲染器，避免 ANGLE 悄悄回退到 SwiftShader，出了片才发现还在用 CPU。
           if (backendRequiresHardware()) {
             const renderer = await (deps.readRenderer || readRecorderRenderer)(browser);
             if (!isHardwareRenderer(renderer)) {

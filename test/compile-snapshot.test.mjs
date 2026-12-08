@@ -1,6 +1,6 @@
 import { describe, it, expect, afterAll } from "vitest";
 import { spawn } from "node:child_process";
-import { readFileSync, rmSync, existsSync } from "node:fs";
+import { readFileSync, rmSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,5 +83,38 @@ describe("offline compile snapshot", () => {
     expect(story.scenes).toHaveLength(1);
     expect(story._timeline.length).toBeGreaterThan(0);
     expect(sanitizeStory(story)).toMatchSnapshot();
+  }, 120000);
+});
+
+describe("compiled BGM volume", () => {
+  it("emits the same volume for WebGAL playback and the post-mix", async () => {
+    const inputDir = path.join(OUT_DIR, "bgm-volume-input");
+    mkdirSync(inputDir, { recursive: true });
+    const storyPath = path.join(inputDir, "story.json");
+    const manifestPath = path.join(inputDir, "manifest.json");
+    const out = path.join(inputDir, "compiled");
+    const volumes = [0, 1, 2, 55, 100, undefined];
+    const actions = volumes.flatMap((volume) => [
+      { type: "bgm", assetId: "theme", volume },
+      { type: "wait", durationSec: 1 },
+      { type: "bgm", assetId: "none", enter: 0 }
+    ]);
+    writeFileSync(storyPath, JSON.stringify({
+      title: "BGM volume", description: "Compile regression", durationSec: 6,
+      characters: [], scenes: [{ title: "Scene", actions }]
+    }));
+    writeFileSync(manifestPath, JSON.stringify({ assets: [{
+      id: "theme", kind: "bgm", fileName: "s_Title.mp3",
+      path: path.join(FIXTURE_ASSETS, "bgm", "s_Title.mp3")
+    }] }));
+    await runCli(["cli", "compile", storyPath, "--assets", manifestPath,
+      "--out", out, "--figure-dir", path.join(inputDir, "no-such-figure"), "--no-theme"]);
+
+    const script = readFileSync(path.join(out, "game", "scene", "start.txt"), "utf8");
+    const scriptVolumes = [...script.matchAll(/^bgm:s_Title\.mp3 -volume=(\d+)/gm)]
+      .map((match) => Number(match[1]));
+    expect(scriptVolumes).toEqual([0, 1, 2, 55, 100, 55]);
+    const story = JSON.parse(readFileSync(path.join(out, "story.json"), "utf8"));
+    expect(story.bgm.map((entry) => entry.volume)).toEqual([0, 0.01, 0.02, 0.55, 1, 0.55]);
   }, 120000);
 });

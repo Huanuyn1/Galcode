@@ -84,26 +84,17 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
     window.clearTimeout = (id) => timers.delete(id);
     window.clearInterval = (id) => timers.delete(id);
 
-    // --- deterministic per-character text fade-in -------------------------
-    // WebGAL renders one <span> per character, each with its own
-    // `animation: TextDelayShow ...` plus an inline animationDelay. The CSS
-    // animation therefore advances on real wall-clock time. We pin
-    // animation.currentTime to "virtual time since THIS batch's animation
-    // started" and let the browser apply animationDelay itself (never subtract
-    // it twice).
+    // 确定性录制的逐字淡入：CSS 动画默认跟浏览器的实际时钟走。
+    // 改为按「当前虚拟时间减去本批动画的虚拟起点」推进 currentTime。
+    // 浏览器会自行应用 animationDelay，不能在这里再减一次。
     const TEXT_ANIMATION_NAME = "TextDelayShow";
     let textBatch = null; // { startMs, animations: WeakSet }
 
-    // Scoped to the textbox: querying every node each frame would be far too
-    // expensive on a live game page.
+    // 只找字幕框相关元素，避免逐帧扫描整页。
     //
-    // The class names below are the ones that actually reach the DOM. WebGAL
-    // styles the spans through CSS Modules / emotion, so the readable name
-    // `TextBox_textElement_start` is usually replaced by a generated hash
-    // (`css-18lms89`). What stays literal is the marker suffix
-    // `Textelement_start`, which IMSSTextbox.tsx and StandardTextbox.tsx append
-    // by hand. Note the capital T: a case-sensitive `[class*='textElement']`
-    // matches nothing, which silently disabled the whole sync.
+    // WebGAL 样式生成的类名可能被哈希化，如 `css-18lms89`。
+    // IMSSTextbox.tsx 与 StandardTextbox.tsx 手动追加的 `Textelement_start` 则仍在 DOM 中。
+    // 注意大写 T；大小写敏感的 `[class*="textElement"]` 会漏掉这个类名。
     const TEXT_SELECTOR = [
       ".Textelement_start",
       ".TextBox_textElement_start",
@@ -129,16 +120,9 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
       return found;
     }
 
-    // Object identity is the only reliable batch signal. WebGAL rebuilds the
-    // spans when the sentence changes, and a rebuilt <span> can carry the very
-    // same text and even the same animation startTime, so a key made of those
-    // strings would silently reuse the previous batch's virtual origin. The
-    // WeakSet of animation objects below is that identity check.
-
-    // A batch is "the same" as long as at least one of its animations is still
-    // on screen. WebGAL may append spans as the sentence types out, and that
-    // must not restart the fade for the characters already shown; only a
-    // rebuild (new animation objects, no overlap at all) starts a new origin.
+    // 用 WeakSet 按动画对象判断批次。相同字幕重新建节点时，文字和 startTime 可能一样，不能拿来作键。
+    // 只要还有原批次的动画对象，就沿用起点；逐字追加不应重播已显示的字。
+    // 整批对象换掉时，才把当前虚拟时间作为新起点。
     function startsNewTextBatch(entries) {
       if (!textBatch) return true;
       for (const { animation } of entries) {
@@ -154,7 +138,7 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
         return;
       }
       if (startsNewTextBatch(entries)) {
-        // New batch: its own virtual origin is right now.
+        // 新批次从当前虚拟时间开始。
         textBatch = { startMs: virtualNowMs, animations: new WeakSet() };
       }
       const elapsed = Math.max(0, virtualNowMs - textBatch.startMs);
@@ -162,15 +146,13 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
         try {
           if (!textBatch.animations.has(animation)) {
             textBatch.animations.add(animation);
-            // Take the animation off the real clock before seeking it.
+            // 暂停真实时钟驱动，再手动定位动画进度。
             animation.pause();
           }
-          // currentTime is measured from the animation's own start, which is
-          // exactly where animationDelay begins. The browser applies the delay
-          // itself, so it must not be subtracted here.
+          // currentTime 从动画自身起点计时；动画延迟由浏览器处理，这里不重复扣除。
           animation.currentTime = elapsed;
         } catch {
-          // Non-CSS animations or detached nodes: leave them alone.
+          // 跳过非 CSS 动画或已脱离文档的节点。
         }
       }
     }
@@ -256,11 +238,7 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
         s.total += realPerformanceNow() - tickStart;
         if (cbTime > s.max) s.max = cbTime;
       }
-      // Per-character text fade-ins are CSS animations, and CSS animations run
-      // on the REAL timeline — not the virtual clock. Without this, a fast host
-      // has every character fully faded in by the time the screenshot is taken
-      // while a slow host is still at opacity 0, for the exact same virtual
-      // frame. Drive each batch's animation from its own virtual start instead.
+      // 取帧前按虚拟时间同步逐字动画。否则同一虚拟帧的字幕进度会随真实录制速度变化。
       syncTextAnimations(virtualMs);
 
       if (waitForPaint) return window.__galcodeWaitForPaint();

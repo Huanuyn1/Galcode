@@ -318,6 +318,36 @@ describe("mesa backend", () => {
     expect(manifest.gpuBackend).toBe("mesa");
   });
 
+  it("fails instead of falling back when an explicit Turnip probe fails", async () => {
+    const { backendRequiresHardware, currentGpuPreference, setGpuPreference } = await import("../src/recorder/browser.mjs");
+    const previous = process.env.GALCODE_GPU;
+    // 模拟同一进程此前已经自动退回 Mesa。
+    setGpuPreference("mesa");
+    process.env.GALCODE_GPU = "turnip";
+    const attempts = [];
+    try {
+      await expect(ensureRecorderBrowser({
+        cacheDir: tmp,
+        mesaAvailable: true,
+        turnipAvailable: () => true,
+        installImpl: stubInstall(),
+        probeImpl: async () => {
+          attempts.push(currentGpuPreference());
+          if (currentGpuPreference() === "mesa") return { ok: true };
+          return { ok: false, gpuBackendFailure: true, error: "Turnip draw failed" };
+        }
+      })).rejects.toThrow(/Turnip draw failed/);
+      expect(attempts).toEqual(["turnip"]);
+      expect(backendRequiresHardware()).toBe(true);
+      const manifest = JSON.parse(await fs.readFile(path.join(tmp, "manifest.json"), "utf8"));
+      expect(manifest.gpuBackend).not.toBe("mesa");
+    } finally {
+      setGpuPreference(null);
+      if (previous === undefined) delete process.env.GALCODE_GPU;
+      else process.env.GALCODE_GPU = previous;
+    }
+  });
+
   it("leaves the backend alone when the host has no Mesa to fall back to", async () => {
     const { ensureRecorderBrowser, setGpuPreference } = await import("../src/recorder/browser.mjs");
     setGpuPreference(null);

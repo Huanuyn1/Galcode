@@ -19,6 +19,7 @@ import {
   createBgmSchedule,
   finalizeBgmSchedule,
   mergeBgmEntries,
+  bgmVolumePercent,
   recordBgmPlay,
   recordBgmStop
 } from "./bgm-timeline.mjs";
@@ -2475,9 +2476,8 @@ async function compileStory(story, manifest, outDir, flags) {
   if (flags.filmMode) sceneText.push("filmMode:enable;");
 
   let firstScene = true;
-  // The post-mix soundtrack is derived from the same events that produce the
-  // WebGAL `bgm:` commands, so the two cannot drift apart. `clockMs` mirrors
-  // buildStoryTiming exactly: only action durations advance the story clock.
+  // 后混时间表与 WebGAL 的 `bgm:` 指令来自同一组事件。
+  // `clockMs` 与 buildStoryTiming 一致：只有动作的时长会推进故事时间。
   const bgmSchedule = createBgmSchedule();
   let clockMs = 0;
   for (const scene of story.scenes) {
@@ -2534,11 +2534,8 @@ async function compileStory(story, manifest, outDir, flags) {
 
   applyStoryTiming(story);
 
-  // Write the soundtrack schedule derived from the emitted `bgm:` commands back
-  // onto the story, in the existing story.bgm[] contract. Paths stay relative to
-  // the project directory (game/bgm/<name>) so nothing hard-codes a host path.
-  // Legacy top-level BGM entries are kept unless they would double-mix an event
-  // the compiler already produced.
+  // 按现有 story.bgm[] 格式写入配乐时间表，使用相对于工程目录的路径。
+  // 保留旧的顶层 BGM 条目，但不重复混入已经由编译器生成的事件。
   const derivedBgm = finalizeBgmSchedule(bgmSchedule, {
     totalSec: story._contentDurationSec || story.durationSec || clockMs / 1000
   });
@@ -2557,10 +2554,7 @@ async function compileStory(story, manifest, outDir, flags) {
       if (bgm.assetPath && fssync.existsSync(bgm.assetPath)) {
         const bgmTarget = path.join(gameDir, "bgm", path.basename(bgm.assetPath));
         try { await fs.copyFile(bgm.assetPath, bgmTarget); } catch {}
-        // Prefer the project-relative reference over a host absolute path: the
-        // compiled project must stay valid after it is copied to another device
-        // (the phone recordings re-use these trees), so nothing here may pin an
-        // absolute host path into story.json.
+        // 使用工程相对路径，使编译产物复制到另一台设备后仍能读取配乐。
         if (!bgm.assetName) bgm.assetName = path.basename(bgm.assetPath);
         bgm.assetPath = `game/bgm/${path.basename(bgm.assetPath)}`;
         bgm._copiedPath = bgm.assetPath;
@@ -2636,23 +2630,23 @@ async function compileAction(action, assetMap, gameDir, copied, context = {}) {
   if (action.type === "bgm") {
     const fadeMs = Math.max(0, Number(action.fadeIn ?? action.enter ?? 1200) || 0);
     const fadeSec = fadeMs / 1000;
-    // Stopping: WebGAL treats `bgm:none` as a fade-out when -enter > 0 and a
-    // hard cut when -enter=0, so both branches emit an explicit command.
+    // 显式生成停播指令。`-enter` 大于 0 时淡出，等于 0 时立即停止。
     if (action.assetId === "none" || action.stop === true) {
       recordBgmStop(context.bgmSchedule, { atSec: context.atSec, fadeOut: fadeSec });
       return `bgm:none -enter=${fadeMs};`;
     }
     const name = await copyAssetForWebGAL(assetMap.get(action.assetId), gameDir, "bgm", copied);
     if (!name) return null;
+    const volume = bgmVolumePercent(action.volume);
     recordBgmPlay(context.bgmSchedule, {
       assetName: name,
       assetPath: `game/bgm/${name}`,
       atSec: context.atSec,
-      volume: Number(action.volume || 55),
+      volume,
       fadeIn: fadeSec,
       offsetSec: Number(action.offsetSec || action.startSec || 0) || 0
     });
-    return `bgm:${escapeCommandValue(name)} -volume=${Number(action.volume || 55)} -enter=${fadeMs};`;
+    return `bgm:${escapeCommandValue(name)} -volume=${volume} -enter=${fadeMs};`;
   }
   if (action.type === "background") {
     const name = await copyAssetForWebGAL(assetMap.get(action.assetId), gameDir, "background", copied);

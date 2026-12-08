@@ -56,16 +56,13 @@ export async function createRecorderPage(browser) {
 
 // Test the full route, including a draw call and the pixels returned by CDP.
 // A WebGL context that can only clear the framebuffer is insufficient.
-// True when the selected backend is supposed to end up on real hardware.
-// Only the Turnip path makes that promise; every other backend is software.
+// 显式选择 Turnip 时，录制必须使用硬件渲染。
 export function backendRequiresHardware(env = process.env) {
   return turnipRequested(env);
 }
 
-// Cheap renderer-string read (no draw, no screenshot). The Turnip path uses
-// this to prove ANGLE really landed on Adreno: every launch flag can be correct
-// while the GPU process still silently degrades to SwiftShader, and a recording
-// that looks fine at 10x the cost is worse than a loud failure.
+// 只读取渲染器名称，不绘图、不截图。即使启动参数正确，ANGLE 仍可能退回 SwiftShader，
+// 因此启动后要核实实际使用的后端。
 export async function readRecorderRenderer(browser) {
   const page = await createRecorderPage(browser);
   try {
@@ -145,13 +142,13 @@ function manifestPath(cacheDir) {
 }
 
 function gpuPreference(env = process.env) {
-  return gpuOverride || String(env.GALCODE_GPU || "auto").toLowerCase();
+  const requested = String(env.GALCODE_GPU || "auto").toLowerCase();
+  // 之前的软渲染回退不能覆盖本次显式指定的 Turnip。
+  return requested === "turnip" ? requested : gpuOverride || requested;
 }
 
-// `GALCODE_GPU=turnip` selects the Android hardware path (KGSL + Turnip Vulkan).
-// It is never chosen automatically: a working-looking Turnip install can still
-// fall back to SwiftShader inside ANGLE, so the caller opts in and the renderer
-// string is verified after launch instead of assumed.
+// `GALCODE_GPU=turnip` 显式启用 Android 的 KGSL + Turnip Vulkan 路径。
+// 不会自动选用；启动后以实际读到的渲染器为准。
 function turnipRequested(env = process.env) {
   return gpuPreference(env) === "turnip";
 }
@@ -489,11 +486,13 @@ async function snapshotInstall(cacheDir, executablePath, probe) {
 // time) and repairing on integrity/probe failure. installImpl/probeImpl are
 // injectable so tests stay hermetic.
 export async function ensureRecorderBrowser(options = {}) {
-  const { cacheDir = recorderCacheDir(), log = () => {}, probeImpl, launchImpl, mesaAvailable } = options;
-  // An explicit Turnip request must fail loudly when the host cannot honour it.
-  // Silently recording on SwiftShader would "work" — and take 10x longer than
-  // the user asked for, which is exactly the bug this backend exists to avoid.
-  if (turnipRequested() && !turnipBackendAvailable()) {
+  const {
+    cacheDir = recorderCacheDir(), log = () => {}, probeImpl, launchImpl, mesaAvailable,
+    turnipAvailable = turnipBackendAvailable
+  } = options;
+  const requiresTurnip = turnipRequested();
+  // 显式指定 Turnip 时，如果设备或驱动不满足要求就直接报错，不默默切回软渲染。
+  if (requiresTurnip && !turnipAvailable()) {
     throw new Error(
       "GALCODE_GPU=turnip 但本机没有可用的硬件 GPU 后端：" +
       "需要 KGSL 版 Mesa Vulkan 驱动（GALCODE_TURNIP_ICD 指向 freedreno_kgsl.json）" +
@@ -521,7 +520,7 @@ export async function ensureRecorderBrowser(options = {}) {
   // stack exists, rerun setup against it instead of failing the whole record.
   // ONLY GPU-backend failures qualify: retrying a download/network error on
   // Mesa would just run the same failing install a second time.
-  if (firstError?.gpuBackendFailure && gpuPreference() !== "mesa" && hasMesa) {
+  if (!requiresTurnip && firstError?.gpuBackendFailure && gpuPreference() !== "mesa" && hasMesa) {
     log?.("SwiftShader cannot rasterize WebGL here; retrying with the system Mesa (llvmpipe) backend…");
     setGpuPreference("mesa");
     try {

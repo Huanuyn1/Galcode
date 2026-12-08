@@ -7,7 +7,7 @@ import {
   createBgmSchedule,
   finalizeBgmSchedule,
   mergeBgmEntries,
-  normalizeVolume,
+  bgmVolumePercent,
   recordBgmPlay,
   recordBgmStop
 } from "../src/bgm-timeline.mjs";
@@ -25,7 +25,7 @@ afterEach(async () => {
 describe("bgm schedule (compile-time events)", () => {
   it("keeps the first scene silent and enters on the second", () => {
     const schedule = createBgmSchedule();
-    // Scene 1 (0-10s) has no bgm event at all.
+    // 第一场（0～10 秒）没有 BGM 事件。
     recordBgmPlay(schedule, { assetName: "theme.mp3", atSec: 10, volume: 55, fadeIn: 1.8 });
     const entries = finalizeBgmSchedule(schedule, { totalSec: 30 });
     expect(entries).toHaveLength(1);
@@ -40,7 +40,7 @@ describe("bgm schedule (compile-time events)", () => {
     recordBgmStop(schedule, { atSec: 8, fadeOut: 1 });
     recordBgmPlay(schedule, { assetName: "theme.mp3", atSec: 10, volume: 55 });
     const entries = finalizeBgmSchedule(schedule, { totalSec: 12 });
-    // Not deduplicated by file name: two distinct windows on the timeline.
+    // 同一文件有两段独立的时间区间，不能按文件名去重。
     expect(entries).toHaveLength(2);
     expect(entries[0]).toMatchObject({ startSec: 4, endSec: 8, fadeOut: 1 });
     expect(entries[1]).toMatchObject({ startSec: 10, endSec: 12 });
@@ -57,9 +57,15 @@ describe("bgm schedule (compile-time events)", () => {
   });
 
   it("normalizes WebGAL 0..100 volumes and keeps 0..1 values", () => {
-    expect(normalizeVolume(55)).toBeCloseTo(0.55, 5);
-    expect(normalizeVolume(0.25)).toBeCloseTo(0.25, 5);
-    expect(normalizeVolume(undefined)).toBeCloseTo(0.55, 5);
+    expect(bgmVolumePercent(undefined)).toBe(55);
+    expect(bgmVolumePercent("invalid")).toBe(55);
+    for (const [percent, gain] of [[0, 0], [1, 0.01], [2, 0.02], [55, 0.55], [100, 1]]) {
+      const schedule = createBgmSchedule();
+      const volume = bgmVolumePercent(percent);
+      expect(volume).toBe(percent);
+      recordBgmPlay(schedule, { assetName: "theme.mp3", atSec: 0, volume });
+      expect(finalizeBgmSchedule(schedule, { totalSec: 1 })[0].volume).toBe(gain);
+    }
   });
 
   it("keeps legacy top-level bgm but drops a duplicate of a derived window", () => {
@@ -94,7 +100,7 @@ describe("buildBgmMixPlan separates source offset from timeline placement", () =
   });
 });
 
-// ---- real ffmpeg: silence / entry / stop / restart / fade, measured on audio ----
+// 用真实的 FFmpeg 和音量测量检查：静音、入场、停播、再次播放与淡入。
 
 function runFfmpegCapturingStderr(args) {
   return new Promise((resolve, reject) => {
@@ -106,7 +112,7 @@ function runFfmpegCapturingStderr(args) {
   });
 }
 
-// Max sample level (dBFS) over a window of the finished file.
+// 读取成片指定区间的峰值电平（dBFS）。
 async function maxVolumeDb(file, fromSec, durSec) {
   const stderr = await runFfmpegCapturingStderr([
     "-hide_banner", "-nostats", "-ss", String(fromSec), "-t", String(durSec), "-i", file,
@@ -136,7 +142,7 @@ describe("mixBgm audio placement with real ffmpeg", () => {
     }
     const video = path.join(tmp, "video.mp4");
     const tone = path.join(tmp, "tone.wav");
-    // 12s silent video; a steady 440Hz tone as the single BGM file.
+    // 生成 12 秒静音视频，用稳定的 440 Hz 纯音作为配乐。
     await runFfmpeg(["-y", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=10:d=12",
       "-pix_fmt", "yuv420p", "-c:v", "libx264", video]);
     await runFfmpeg(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
@@ -145,8 +151,7 @@ describe("mixBgm audio placement with real ffmpeg", () => {
     await fs.mkdir(path.join(tmp, "game", "bgm"), { recursive: true });
     await fs.copyFile(tone, path.join(tmp, "game", "bgm", "theme.wav"));
 
-    // Scene 1 (0-4s): no music. Scene 2 (4-8s): enters. 8-10s: stopped.
-    // Scene 4 (10-12s): the SAME file starts again.
+    // 0～4 秒无音乐，4～8 秒播放，8～10 秒停播，10～12 秒再次播放同一文件。
     await fs.writeFile(path.join(tmp, "story.json"), JSON.stringify({
       title: "bgm-placement",
       _totalDurationSec: 12,
@@ -159,14 +164,14 @@ describe("mixBgm audio placement with real ffmpeg", () => {
     const result = await mixBgm(tmp, video, {});
     expect(result.mixed).toBe(true);
 
-    // Stream + duration contract.
+    // 检查音轨是否存在、时长是否对齐。
     const streams = await audioStreamInfo(video);
     expect(streams).toHaveLength(1);
     expect(streams[0].codec_name).toBe("aac");
     const duration = await probeMediaSeconds(video);
     expect(Math.abs(duration - 12)).toBeLessThan(0.35);
 
-    // Actual levels: silence → entry → silence → same file again.
+    // 按实测电平核对：静音 → 入场 → 静音 → 重播。
     const beforeEntry = await maxVolumeDb(video, 0.5, 2.5);
     const duringEntry = await maxVolumeDb(video, 5, 2);
     const afterStop = await maxVolumeDb(video, 8.3, 1.2);
@@ -176,7 +181,7 @@ describe("mixBgm audio placement with real ffmpeg", () => {
     expect(afterStop).toBeLessThan(-60);
     expect(afterRestart).toBeGreaterThan(-20);
 
-    // Fade-in: 1s ramp from 4s, so the first 0.2s is quieter than mid-entry.
+    // 从第 4 秒开始淡入 1 秒，前 0.2 秒应比稳定播放阶段更轻。
     const atFadeStart = await maxVolumeDb(video, 4.02, 0.18);
     const atFadeEnd = await maxVolumeDb(video, 6.5, 0.5);
     expect(atFadeStart).toBeLessThan(atFadeEnd - 6);

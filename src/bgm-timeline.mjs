@@ -1,15 +1,8 @@
-// BGM schedule: the single authoritative list of "what the engine actually
-// plays, and when". The compiler emits a WebGAL `bgm:` / `bgm:none` command AND
-// records the matching event here in the same breath, so the post-mix
-// soundtrack cannot drift from what the preview plays.
-//
-// The finished entries use the existing story.bgm[] contract
-// (assetName / assetPath / startSec / endSec / volume / fadeIn / fadeOut) plus
-// one new field: offsetSec = where inside the source file to start reading.
-// Keeping the source offset separate from the timeline position is what makes
-// `atrim` (source) and `adelay` (placement) independent in mix-bgm.mjs.
+// BGM 时间表：编译器生成 WebGAL 的 `bgm:` / `bgm:none` 指令时，也同时记录对应事件。
+// 录制后按这份时间表混音。沿用 story.bgm[] 的字段，另加 offsetSec 表示从源文件第几秒开始读。
+// 在 mix-bgm.mjs 中，`atrim` 裁剪源文件，`adelay` 决定在成片第几秒入场。
 
-export const DEFAULT_BGM_VOLUME = 0.55;
+export const DEFAULT_BGM_VOLUME_PERCENT = 55;
 export const DEFAULT_BGM_FADE_IN = 1.8;
 export const DEFAULT_BGM_FADE_OUT = 2;
 
@@ -24,7 +17,7 @@ export function recordBgmPlay(schedule, { assetName, assetPath, atSec, volume, f
     assetName: String(assetName),
     assetPath: assetPath || "",
     atSec: Math.max(0, Number(atSec) || 0),
-    volume: normalizeVolume(volume),
+    volume: bgmVolumePercent(volume) / 100,
     fadeIn: Math.max(0, Number(fadeIn ?? DEFAULT_BGM_FADE_IN) || 0),
     offsetSec: Math.max(0, Number(offsetSec) || 0)
   };
@@ -42,18 +35,16 @@ export function recordBgmStop(schedule, { atSec, fadeOut } = {}) {
   return event;
 }
 
-// WebGAL takes -volume in 0..100; the story.bgm contract uses 0..1.
-export function normalizeVolume(value) {
+// WebGAL 的 -volume 是 0～100 的百分比，story.bgm 的音量则是 0～1。
+export function bgmVolumePercent(value) {
+  if (value == null || String(value).trim() === "") return DEFAULT_BGM_VOLUME_PERCENT;
   const raw = Number(value);
-  if (!Number.isFinite(raw)) return DEFAULT_BGM_VOLUME;
-  return Math.max(0, Math.min(raw > 1 ? raw / 100 : raw, 1));
+  if (!Number.isFinite(raw)) return DEFAULT_BGM_VOLUME_PERCENT;
+  return Math.max(0, Math.min(raw, 100));
 }
 
-// Fold play/stop events into absolute windows on the finished video. A play
-// while something is already playing REPLACES it (that is what WebGAL's
-// playBgm does), so the previous window closes at the new track's start. A
-// file that is stopped and later started again yields two separate entries —
-// events are never deduplicated by file name.
+// 把播放、停播事件整理成成片时间轴上的区间。新的播放事件结束上一段；
+// 同一文件停止后再播会生成两个独立区间，不按文件名去重。
 export function finalizeBgmSchedule(schedule, { totalSec, fadeOut = DEFAULT_BGM_FADE_OUT } = {}) {
   const end = Math.max(0, Number(totalSec) || 0);
   const events = [...(schedule?.events || [])].sort((a, b) => a.atSec - b.atSec);
@@ -73,8 +64,7 @@ export function finalizeBgmSchedule(schedule, { totalSec, fadeOut = DEFAULT_BGM_
       close(event.atSec, event.fadeOut);
       continue;
     }
-    // No crossfade: WebGAL swaps the source outright, so the outgoing track
-    // ends exactly where the incoming one begins.
+    // 切换曲目不交叉淡化：上一段在下一段开始时结束。
     close(event.atSec, 0);
     current = {
       assetName: event.assetName,
@@ -82,7 +72,7 @@ export function finalizeBgmSchedule(schedule, { totalSec, fadeOut = DEFAULT_BGM_
       startSec: event.atSec,
       endSec: end,
       offsetSec: event.offsetSec || 0,
-      volume: normalizeVolume(event.volume),
+      volume: event.volume,
       fadeIn: event.fadeIn,
       fadeOut
     };
@@ -97,9 +87,7 @@ function sourceKey(entry) {
   return String(raw).split(/[\\/]/).pop().toLowerCase();
 }
 
-// Keep legacy top-level story.bgm[] support, but never mix the same thing
-// twice: a legacy entry that covers the same file over the same stretch of the
-// finished video as a compiler-derived event is dropped.
+// 保留旧的顶层 story.bgm[]，但避免重复混音：同一文件的旧条目若与编译生成的条目在时间上重合，就按下方规则去重。
 export function mergeBgmEntries(derived, legacy, { overlapToleranceSec = 0.5 } = {}) {
   const kept = [];
   for (const entry of Array.isArray(legacy) ? legacy : []) {

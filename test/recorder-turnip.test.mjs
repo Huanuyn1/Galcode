@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   TURNIP_ICD_ENV,
   turnipBackendArgs,
@@ -9,9 +12,17 @@ import {
   describeTurnipBackend
 } from "../src/recorder/turnip.mjs";
 
-// Turnip/KGSL backend tests. These are hermetic: every check that would touch
-// the host (ICD file, /dev/kgsl-3d0) is driven through the explicit env vars the
-// module already supports, so the suite passes on CI machines with no GPU.
+// 测试自行创建 ICD 路径，不依赖宿主机的文件。
+let fixtureDir, icdPath, missingIcdPath;
+beforeAll(() => {
+  fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "galcode-turnip-test-"));
+  icdPath = path.join(fixtureDir, "freedreno_kgsl.json");
+  missingIcdPath = path.join(fixtureDir, "missing.json");
+  fs.writeFileSync(icdPath, "{}");
+});
+afterAll(() => {
+  if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+});
 
 describe("turnipBackendArgs", () => {
   it("pins the flags that were verified to be necessary", () => {
@@ -21,8 +32,7 @@ describe("turnipBackendArgs", () => {
   });
 
   it("keeps --in-process-gpu, which is the one flag that cannot be dropped", () => {
-    // Without it the GPU subprocess dies with exit_code=7 under proot and ANGLE
-    // silently degrades to SwiftShader; the recording still works, just slowly.
+    // 真机上不加此参数时，PRoot 内的 GPU 子进程曾以 exit_code=7 退出，ANGLE 会退回较慢的 SwiftShader。
     expect(turnipBackendArgs({})).toContain("--in-process-gpu");
   });
 
@@ -35,46 +45,42 @@ describe("turnipBackendArgs", () => {
 
 describe("resolveTurnipIcd", () => {
   it("returns null for an explicit path that does not exist", () => {
-    expect(resolveTurnipIcd({ GALCODE_TURNIP_ICD: "/nonexistent/icd.json" })).toBeNull();
+    expect(resolveTurnipIcd({ GALCODE_TURNIP_ICD: missingIcdPath })).toBeNull();
   });
 
   it("honours GALCODE_TURNIP_ICD over the built-in candidates", () => {
-    // /etc/hostname always exists; the point is that the explicit value wins
-    // and is returned verbatim rather than being replaced by a candidate.
-    const icd = resolveTurnipIcd({ GALCODE_TURNIP_ICD: "/etc/hostname" });
-    expect(icd).toBe("/etc/hostname");
+    const icd = resolveTurnipIcd({ GALCODE_TURNIP_ICD: icdPath });
+    expect(icd).toBe(icdPath);
   });
 });
 
 describe("turnipBackendEnv", () => {
   it("returns null when no ICD resolves", () => {
-    expect(turnipBackendEnv({ GALCODE_TURNIP_ICD: "/nonexistent/icd.json" })).toBeNull();
+    expect(turnipBackendEnv({ GALCODE_TURNIP_ICD: missingIcdPath })).toBeNull();
   });
 
   it("sets VK_DRIVER_FILES and leaves the rest of the environment intact", () => {
-    const env = turnipBackendEnv({ GALCODE_TURNIP_ICD: "/etc/hostname", PATH: "/usr/bin" });
-    expect(env[TURNIP_ICD_ENV]).toBe("/etc/hostname");
+    const env = turnipBackendEnv({ GALCODE_TURNIP_ICD: icdPath, PATH: "/usr/bin" });
+    expect(env[TURNIP_ICD_ENV]).toBe(icdPath);
     expect(env.PATH).toBe("/usr/bin");
   });
 
   it("never rewrites the system ICD directory variable", () => {
-    // Pointing VK_ICD_FILENAMES at our build would break every other Vulkan
-    // program on the host; only VK_DRIVER_FILES is scoped to this launch.
-    const env = turnipBackendEnv({ GALCODE_TURNIP_ICD: "/etc/hostname" });
+    // 本次启动只设置 VK_DRIVER_FILES；不改已有的 VK_ICD_FILENAMES。
+    const env = turnipBackendEnv({ GALCODE_TURNIP_ICD: icdPath });
     expect(env.VK_ICD_FILENAMES).toBeUndefined();
   });
 });
 
 describe("turnipBackendAvailable", () => {
   it("is false when the ICD is missing", () => {
-    expect(turnipBackendAvailable({ env: { GALCODE_TURNIP_ICD: "/nonexistent/icd.json" } })).toBe(false);
+    expect(turnipBackendAvailable({ env: { GALCODE_TURNIP_ICD: missingIcdPath } })).toBe(false);
   });
 
   it("can skip the KGSL probe for a caller that brought its own device", () => {
-    // requireKgsl:false is for hosts wired up through some other path; the ICD
-    // alone then decides availability.
+    // requireKgsl:false 用于已经通过其他方式接入设备的主机，不要求检查 KGSL 节点。
     const available = turnipBackendAvailable({
-      env: { GALCODE_TURNIP_ICD: "/etc/hostname" },
+      env: { GALCODE_TURNIP_ICD: icdPath },
       requireKgsl: false
     });
     expect(available).toBe(process.platform === "linux" && process.arch === "arm64");
@@ -96,8 +102,7 @@ describe("isHardwareRenderer", () => {
   });
 
   it("rejects an empty string rather than treating it as hardware", () => {
-    // An empty renderer means the GPU process never came up; calling that
-    // "hardware" would skip the very check this function exists to perform.
+    // 渲染器名称为空时不能视为硬件渲染，否则就绕过了校验。
     expect(isHardwareRenderer("")).toBe(false);
     expect(isHardwareRenderer(undefined)).toBe(false);
   });
@@ -110,15 +115,14 @@ describe("isHardwareRenderer", () => {
 
 describe("describeTurnipBackend", () => {
   it("explains a missing ICD instead of failing silently", () => {
-    const text = describeTurnipBackend({ env: { GALCODE_TURNIP_ICD: "/nonexistent/icd.json" } });
+    const text = describeTurnipBackend({ env: { GALCODE_TURNIP_ICD: missingIcdPath } });
     expect(text).toContain("未找到");
     expect(text).toContain("GALCODE_TURNIP_ICD");
   });
 
-  it("distinguishes a missing device node from a missing driver", () => {
-    // The two failure modes need different fixes, so the message must differ.
-    const missingDriver = describeTurnipBackend({ env: { GALCODE_TURNIP_ICD: "/nonexistent/icd.json" } });
-    const withDriver = describeTurnipBackend({ env: { GALCODE_TURNIP_ICD: "/etc/hostname" } });
+  it("does not report a missing driver when the ICD exists", () => {
+    const missingDriver = describeTurnipBackend({ env: { GALCODE_TURNIP_ICD: missingIcdPath } });
+    const withDriver = describeTurnipBackend({ env: { GALCODE_TURNIP_ICD: icdPath } });
     expect(withDriver).not.toBe(missingDriver);
   });
 });

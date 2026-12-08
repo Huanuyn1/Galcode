@@ -277,9 +277,9 @@ macOS 的 realtime/vt-policy 链默认尝试 ANGLE Metal 硬件渲染，启动�
 
 ### Android / 手机端：容器内 Turnip + KGSL 硬件 GPU（GALCODE_GPU=turnip）
 
-手机 proot 容器里的 headless-shell **可以**直接跑在 Adreno / Mali 上。早先认为不行，是因为「Adreno 的 userspace driver 在 Android 系统侧」这个判断只对了一半——真正卡住的是两件事：
+手机 proot 容器里的 headless-shell 已在一加 Ace 3 Pro 的 Adreno 750 上验证可用（不代表支持 Mali 或其他机型）。早先认为不行，是因为「Adreno 的 userspace driver 在 Android 系统侧」这个判断只对了一半——真正卡住的是两件事：
 
-1. 容器里的 `/dev/kgsl-3d0` 被替换成了自指符号链接，`open()` 拿不到真设备；
+1. 容器必须能打开真正的 `/dev/kgsl-3d0` 字符设备；仅看到路径或普通文件不足以证明驱动可用；
 2. 系统自带的 `libvulkan_freedreno.so` 只编了 DRM 后端（`tu_knl_drm` / `tu_knl_drm_msm`），没有 KGSL 后端，所以即使有设备节点也接不上。
 
 两个都解决之后，Chrome 的 ANGLE 就能在 Vulkan 上跑 Turnip：
@@ -293,13 +293,13 @@ GALCODE_GPU=turnip galcode record <projectDir> --resolution 1
 
 - `GALCODE_TURNIP_ICD` 也可省略，Galcode 会在 `/root/workspace/turnip-kgsl/icd/`、`/usr/local/share/vulkan/icd.d/`、`~/.local/share/vulkan/icd.d/` 下找 `freedreno_kgsl.json`。
 - 只覆盖 `VK_DRIVER_FILES` 这一个环境变量，系统 ICD 目录原样保留，进程退出即失效。
-- Chrome 参数只要 `--use-angle=vulkan --in-process-gpu`；**`--in-process-gpu` 是必须的**——独立 GPU 子进程在 proot 下会因 seccomp/namespace 缺失 `exit_code=7` 反复崩溃，ANGLE 随后静默退回 SwiftShader。
+- Chrome 启动配置包含 `--use-angle=vulkan --in-process-gpu`；**`--in-process-gpu` 是必须的**——独立 GPU 子进程在 proot 下会因 seccomp/namespace 缺失 `exit_code=7` 反复崩溃，ANGLE 随后静默退回 SwiftShader。
 - `GALCODE_GPU=turnip` 是显式 opt-in，不会被自动选中；开录前会读一次 renderer 字符串，不是 `Turnip/Adreno` 就直接报错，不会花几分钟渲完才发现跑在软件上。
 - 实测（240 帧，Adreno 750）：0.5x 密度 16.7s（软件 33.5s），原生 1x 12.0s（软件 50.3s）。**上硬件后不要再用 `--resolution 0.5` 省时间**，原生分辨率反而更快。
 
 ### Android / 手机端：用本机 Chrome 的硬件 GPU 录制（--browser-url）
 
-手机 proot 容器里的 headless-shell **摸不到 Android 的 GPU 驱动**（Adreno / Mali 的 userspace driver 在 Android 系统侧），所以容器里只有 SwiftShader / llvmpipe 两条软件路径，350ms+/帧就是天花板。想让高通 / 联发科的 GPU 出工，正路是**借本机 Android Chrome 渲染、CDP 取帧**：`--browser-url` 让 Galcode 连上一个已经在跑的 Chrome，而不是自己启动 headless-shell。
+如果容器内的 Turnip + KGSL 不可用，也可以选择**借本机 Android Chrome 渲染、CDP 取帧**：`--browser-url` 让 Galcode 连上一个已经在跑的 Chrome，而不是自己启动 headless-shell。
 
 ```bash
 # 1. 手机开开发者选项 + 无线调试（Android 11+），在 Termux 里配对本机 adb：

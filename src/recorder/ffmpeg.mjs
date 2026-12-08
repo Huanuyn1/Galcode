@@ -149,9 +149,8 @@ export async function probeMediaSeconds(file, ffprobe = "ffprobe") {
   }
 }
 
-// Channel count of a media file's first audio stream (0 when absent). The BGM
-// mix uses it to build a silent anchor track that matches the soundtrack, so a
-// stereo track is not downmixed to mono and a mono one is not upmixed.
+// 读取文件中首条音轨的声道数（无音轨时返回 0）。
+// BGM 用它来建立相同声道数的静音基轨，避免不必要的声道转换和音量变化。
 export async function probeAudioChannels(file, ffprobe = "ffprobe") {
   try {
     const text = await new Promise((resolve, reject) => {

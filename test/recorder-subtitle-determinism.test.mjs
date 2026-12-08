@@ -9,14 +9,9 @@ import {
 } from "../src/recorder/browser.mjs";
 import { installExternalFrameClock } from "../src/recorder/vt-policy.mjs";
 
-// Per-character subtitle fade-in under the deterministic recorder must depend on
-// the VIRTUAL frame clock, not on how fast the host happens to run. The page
-// below mimics WebGAL: one span per character, each with
-// `animation: TextDelayShow 1000ms` and an inline animationDelay of 100ms per
-// character. A second sentence appears only after a few seconds.
-//
-// The same virtual frame sequence is driven with two very different real-time
-// pacing profiles; the visible characters and their opacity must agree.
+// 字幕逐字淡入应跟随虚拟帧时钟，不受主机速度影响。
+// 测试页模拟 WebGAL：每个字符一个 span，淡入 1000 毫秒，相邻字符的延迟差 100 毫秒；几秒后换句。
+// 用不同的真实耗时推进相同的虚拟帧序列，检查字数和透明度一致。
 
 const FRAME_MS = 1000 / 30;
 const FADE_MS = 1000;
@@ -57,9 +52,7 @@ async function resolveExecutable() {
   return path.join(recorderCacheDir(), manifest.executablePath);
 }
 
-// Drive N frames of the virtual clock. `burnMs` adds real CPU time per frame so
-// the "slow host" profile spends far more wall time on the identical virtual
-// timeline.
+// 推进指定帧数。burnMs 用真实 CPU 时间模拟慢机，但不改变虚拟时间轴。
 async function pumpFrames(page, count, { burnMs = 0 } = {}) {
   for (let i = 0; i < count; i += 1) {
     if (burnMs > 0) {
@@ -81,26 +74,23 @@ async function runScenario({ burnMs, executablePath }) {
     const page = await browser.newPage();
     await installExternalFrameClock(page, FRAME_MS);
     await page.goto(PAGE, { waitUntil: "domcontentloaded", timeout: 30000 });
-    // First sentence only after ~2s of virtual time.
+    // 第一句在虚拟时间约 2 秒时才出现。
     await pumpFrames(page, 60, { burnMs });
     await page.evaluate((text) => window.__buildText(text), FIRST_SENTENCE);
     const samples = {};
-    // 0.5s into the sentence: the first characters are mid-fade while the
-    // last ones have not started yet (delays are 0..600ms, fade is 1000ms).
+    // 句子出现 0.5 秒后，前几个字仍在淡入，后几个字还没开始（延迟 0～600 毫秒，淡入 1000 毫秒）。
     await pumpFrames(page, 15, { burnMs });
     samples.after1s = await page.evaluate(() => window.__readSpans());
-    // 3.0s in: every character has finished (600ms delay + 1000ms fade).
+    // 3 秒时所有字符都已完成淡入。
     await pumpFrames(page, 75, { burnMs });
     samples.after3s = await page.evaluate(() => window.__readSpans());
-    // Switch to the second sentence: a NEW batch, so it must start from 0.
+    // 换到第二句，作为新批次从头淡入。
     await page.evaluate((text) => window.__buildText(text), SECOND_SENTENCE);
     await pumpFrames(page, 1, { burnMs });
     samples.newBatchFirstFrame = await page.evaluate(() => window.__readSpans());
     await pumpFrames(page, 15, { burnMs });
     samples.newBatchAfter1s = await page.evaluate(() => window.__readSpans());
-    // Rebuild the SAME text: identical characters, brand-new spans. The old
-    // batch's virtual origin must not be inherited just because the strings
-    // happen to match.
+    // 用新 span 重建相同文字；即使文案一样，也不能继承上一批的虚拟起点。
     await page.evaluate((text) => window.__buildText(text), SECOND_SENTENCE);
     await pumpFrames(page, 1, { burnMs });
     samples.rebuiltSameTextFirstFrame = await page.evaluate(() => window.__readSpans());
@@ -125,31 +115,29 @@ describe("deterministic per-character subtitle fade", () => {
     const fast = await runScenario({ burnMs: 0, executablePath });
     const slow = await runScenario({ burnMs: 45, executablePath });
 
-    // Same virtual frames → same visible character count.
+    // 同一虚拟帧的可见字符数应相同。
     expect(fast.after1s.length).toBe(FIRST_SENTENCE.length);
     expect(visibleCount(fast.after1s)).toBe(visibleCount(slow.after1s));
     expect(visibleCount(fast.after3s)).toBe(visibleCount(slow.after3s));
 
-    // Not everything is visible after 1s, and everything is after 3s.
+    // 1 秒时还没全部显现，3 秒时应全部显现。
     expect(visibleCount(fast.after1s)).toBeGreaterThan(0);
     expect(visibleCount(fast.after1s)).toBeLessThan(FIRST_SENTENCE.length);
     expect(visibleCount(fast.after3s)).toBe(FIRST_SENTENCE.length);
 
-    // Opacity per character matches within a small tolerance (rAF/easing
-    // rounding may differ by a frame's worth, hence not pixel-exact).
+    // 比较逐字透明度，允许少量帧与缓动取整误差，不要求逐像素一致。
     for (let i = 0; i < fast.after1s.length; i += 1) {
       expect(Math.abs(fast.after1s[i].opacity - slow.after1s[i].opacity)).toBeLessThan(0.12);
     }
 
-    // The new sentence must NOT inherit the previous batch's start time.
+    // 新句不能继承上一批的起点。
     expect(visibleCount(fast.newBatchFirstFrame)).toBeLessThanOrEqual(2);
     expect(visibleCount(slow.newBatchFirstFrame)).toBeLessThanOrEqual(2);
     expect(visibleCount(fast.newBatchAfter1s)).toBe(visibleCount(slow.newBatchAfter1s));
     expect(visibleCount(fast.newBatchAfter1s)).toBeGreaterThan(0);
     expect(visibleCount(fast.newBatchAfter1s)).toBeLessThan(SECOND_SENTENCE.length);
 
-    // Rebuilding identical text is still a new batch: the fade restarts from
-    // its own origin instead of resuming the previous sentence's progress.
+    // 重建相同文字仍是新批次，淡入必须从头开始。
     expect(visibleCount(fast.rebuiltSameTextFirstFrame)).toBeLessThanOrEqual(2);
     expect(visibleCount(slow.rebuiltSameTextFirstFrame)).toBeLessThanOrEqual(2);
     expect(visibleCount(fast.rebuiltSameTextAfter1s)).toBe(

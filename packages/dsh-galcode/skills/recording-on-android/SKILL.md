@@ -1,6 +1,6 @@
 ---
 name: recording-on-android
-description: 在 Android 手机上用 Adreno/Mali 硬件 GPU 录制 WebGAL 成片 — 容器内 Turnip + KGSL 通路（GALCODE_GPU=turnip），含驱动准备、renderer 校验与常见故障。
+description: 在 Android 手机上用已验证的 Adreno 750 硬件 GPU 录制 WebGAL 成片 — 容器内 Turnip + KGSL 通路（GALCODE_GPU=turnip），含驱动准备、renderer 校验与常见故障。
 whenToUse: 用户要在手机上录片、嫌容器里软件渲染太慢、想知道容器内能不能用真 GPU、或 GALCODE_GPU=turnip 报错需要排查时。
 ---
 
@@ -18,7 +18,7 @@ GALCODE_GPU=turnip galcode record <projectDir> --resolution 1
 
 「Adreno 的 userspace driver 在 Android 系统侧」这个判断只对了一半。真正卡住的是两件事：
 
-1. 容器里的 `/dev/kgsl-3d0` 被替换成了自指符号链接，`open()` 拿不到真设备；
+1. 容器必须能打开真正的 `/dev/kgsl-3d0` 字符设备；仅看到路径或普通文件不足以证明驱动可用；
 2. 系统自带的 `libvulkan_freedreno.so` 只编了 DRM 后端（`tu_knl_drm` / `tu_knl_drm_msm`），没有 KGSL 后端，即使有设备节点也接不上。
 
 ## 前提三件事，缺一不可
