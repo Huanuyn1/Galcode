@@ -149,13 +149,12 @@ export async function probeMediaSeconds(file, ffprobe = "ffprobe") {
   }
 }
 
-// 读取文件中首条音轨的声道数（无音轨时返回 0）。
-// BGM 用它来建立相同声道数的静音基轨，避免不必要的声道转换和音量变化。
-export async function probeAudioChannels(file, ffprobe = "ffprobe") {
+// 读取首条音轨的某个整数字段（读不到或无音轨时返回 0）。
+async function probeAudioStreamField(file, field, ffprobe = "ffprobe") {
   try {
     const text = await new Promise((resolve, reject) => {
       const child = spawn(ffprobe, [
-        "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
+        "-v", "error", "-select_streams", "a:0", "-show_entries", `stream=${field}`,
         "-of", "csv=p=0", file
       ], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
       let out = "";
@@ -164,11 +163,23 @@ export async function probeAudioChannels(file, ffprobe = "ffprobe") {
       child.on("error", reject);
       child.on("exit", (code) => (code === 0 ? resolve(out) : reject(new Error(`ffprobe exited with ${code}`))));
     });
-    const channels = Number.parseInt(text.trim(), 10);
-    return Number.isFinite(channels) && channels > 0 ? channels : 0;
+    const value = Number.parseInt(text.trim(), 10);
+    return Number.isFinite(value) && value > 0 ? value : 0;
   } catch {
     return 0;
   }
+}
+
+// 读取文件中首条音轨的声道数（无音轨时返回 0）。
+// BGM 用它来建立相同声道数的静音基轨，避免不必要的声道转换和音量变化。
+export async function probeAudioChannels(file, ffprobe = "ffprobe") {
+  return probeAudioStreamField(file, "channels", ffprobe);
+}
+
+// 读取文件中首条音轨的采样率（无音轨时返回 0）。
+// BGM 用它来建立同采样率的静音基轨，避免把配乐重采样到别的采样率。
+export async function probeAudioSampleRate(file, ffprobe = "ffprobe") {
+  return probeAudioStreamField(file, "sample_rate", ffprobe);
 }
 
 export async function statFileSize(file) {

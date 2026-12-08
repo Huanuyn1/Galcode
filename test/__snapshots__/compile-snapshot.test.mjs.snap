@@ -134,7 +134,7 @@ exports[`offline compile snapshot > cli yolo --offline produces the expected Web
       "assetName": "s_Title.mp3",
       "assetPath": "<ASSETS>/bgm/s_Title.mp3",
       "startSec": 0,
-      "endSec": 26,
+      "endSec": 28,
       "offsetSec": 0,
       "volume": 0.55,
       "fadeIn": 1.8,

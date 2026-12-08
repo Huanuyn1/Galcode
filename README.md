@@ -291,7 +291,7 @@ galcode doctor                            # 看 "Hardware GPU (GALCODE_GPU=turni
 GALCODE_GPU=turnip galcode record <projectDir> --resolution 1
 ```
 
-- `GALCODE_TURNIP_ICD` 也可省略，Galcode 会在 `/root/workspace/turnip-kgsl/icd/`、`/usr/local/share/vulkan/icd.d/`、`~/.local/share/vulkan/icd.d/` 下找 `freedreno_kgsl.json`。
+- `GALCODE_TURNIP_ICD` 也可省略，Galcode 会在 `/usr/local/share/vulkan/icd.d/`、`~/.local/share/vulkan/icd.d/` 下找 `freedreno_kgsl.json`；其它位置用 `GALCODE_TURNIP_ICD` 显式指定。
 - 只覆盖 `VK_DRIVER_FILES` 这一个环境变量，系统 ICD 目录原样保留，进程退出即失效。
 - Chrome 启动配置包含 `--use-angle=vulkan --in-process-gpu`；**`--in-process-gpu` 是必须的**——独立 GPU 子进程在 proot 下会因 seccomp/namespace 缺失 `exit_code=7` 反复崩溃，ANGLE 随后静默退回 SwiftShader。
 - `GALCODE_GPU=turnip` 是显式 opt-in，不会被自动选中；开录前会读一次 renderer 字符串，不是 `Turnip/Adreno` 就直接报错，不会花几分钟渲完才发现跑在软件上。

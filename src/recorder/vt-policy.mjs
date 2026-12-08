@@ -85,10 +85,13 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
     window.clearInterval = (id) => timers.delete(id);
 
     // 确定性录制的逐字淡入：CSS 动画默认跟浏览器的实际时钟走。
-    // 改为按「当前虚拟时间减去本批动画的虚拟起点」推进 currentTime。
+    // 改为按「当前虚拟时间减去该动画第一次被看到时的虚拟时间」推进 currentTime。
     // 浏览器会自行应用 animationDelay，不能在这里再减一次。
     const TEXT_ANIMATION_NAME = "TextDelayShow";
-    let textBatch = null; // { startMs, animations: WeakSet }
+    // 起点按动画对象记，不整批共用：WebGAL 的 animation-delay 是相对「这一段文字出现的
+    // 时刻」算的（拼接对话里新一段的 delay 从 0 重新算），所以后出现的动画必须有自己的起点。
+    // 用对象身份而不是文字内容：重建同一句文本会得到新的动画对象，不能被当成同一批。
+    const textStartMs = new WeakMap();
 
     // 只找字幕框相关元素，避免逐帧扫描整页。
     //
@@ -120,37 +123,18 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
       return found;
     }
 
-    // 用 WeakSet 按动画对象判断批次。相同字幕重新建节点时，文字和 startTime 可能一样，不能拿来作键。
-    // 只要还有原批次的动画对象，就沿用起点；逐字追加不应重播已显示的字。
-    // 整批对象换掉时，才把当前虚拟时间作为新起点。
-    function startsNewTextBatch(entries) {
-      if (!textBatch) return true;
-      for (const { animation } of entries) {
-        if (textBatch.animations.has(animation)) return false;
-      }
-      return true;
-    }
-
     function syncTextAnimations(virtualNowMs) {
-      const entries = collectTextAnimations();
-      if (!entries.length) {
-        textBatch = null;
-        return;
-      }
-      if (startsNewTextBatch(entries)) {
-        // 新批次从当前虚拟时间开始。
-        textBatch = { startMs: virtualNowMs, animations: new WeakSet() };
-      }
-      const elapsed = Math.max(0, virtualNowMs - textBatch.startMs);
-      for (const { animation } of entries) {
+      for (const { animation } of collectTextAnimations()) {
         try {
-          if (!textBatch.animations.has(animation)) {
-            textBatch.animations.add(animation);
-            // 暂停真实时钟驱动，再手动定位动画进度。
+          let startMs = textStartMs.get(animation);
+          if (startMs === undefined) {
+            // 第一次见到这个动画：记住虚拟起点，并停掉真实时钟驱动。
+            startMs = virtualNowMs;
+            textStartMs.set(animation, startMs);
             animation.pause();
           }
           // currentTime 从动画自身起点计时；动画延迟由浏览器处理，这里不重复扣除。
-          animation.currentTime = elapsed;
+          animation.currentTime = Math.max(0, virtualNowMs - startMs);
         } catch {
           // 跳过非 CSS 动画或已脱离文档的节点。
         }

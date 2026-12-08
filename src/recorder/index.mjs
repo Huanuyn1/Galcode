@@ -74,6 +74,11 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
   const width = Number(flags.width || 1280);
   const height = Number(flags.height || 720);
   const browserUrl = resolveRecorderBrowserUrl(flags);
+  // GALCODE_GPU=turnip 只对自启的 headless 浏览器有意义：接外部浏览器时渲染由对方负责，
+  // 既不会加 Turnip 参数，也不会校验 renderer。不说明的话用户会以为硬件路径生效了。
+  if (browserUrl && backendRequiresHardware()) {
+    log("GALCODE_GPU=turnip 在 --browser-url 下不生效：渲染由外部浏览器负责，本次不启用 Turnip，也不校验 renderer。");
+  }
   const fps = Number(flags.fps || (browserUrl ? 24 : 60));
   const mode = resolveRecordMode(flags);
   const ffmpegCommand = String(flags.ffmpeg || "ffmpeg");

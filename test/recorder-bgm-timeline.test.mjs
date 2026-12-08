@@ -41,8 +41,9 @@ describe("bgm schedule (compile-time events)", () => {
     recordBgmPlay(schedule, { assetName: "theme.mp3", atSec: 10, volume: 55 });
     const entries = finalizeBgmSchedule(schedule, { totalSec: 12 });
     // 同一文件有两段独立的时间区间，不能按文件名去重。
+    // 停播指令在第 8 秒，淡出 1 秒，所以真正无声是在第 9 秒。
     expect(entries).toHaveLength(2);
-    expect(entries[0]).toMatchObject({ startSec: 4, endSec: 8, fadeOut: 1 });
+    expect(entries[0]).toMatchObject({ startSec: 4, endSec: 9, fadeOut: 1 });
     expect(entries[1]).toMatchObject({ startSec: 10, endSec: 12 });
   });
 
@@ -56,7 +57,7 @@ describe("bgm schedule (compile-time events)", () => {
     expect(entries[1]).toMatchObject({ assetName: "b.mp3", startSec: 6, endSec: 10 });
   });
 
-  it("normalizes WebGAL 0..100 volumes and keeps 0..1 values", () => {
+  it("takes the volume as a WebGAL 0..100 percentage and stores it as a 0..1 gain", () => {
     expect(bgmVolumePercent(undefined)).toBe(55);
     expect(bgmVolumePercent("invalid")).toBe(55);
     for (const [percent, gain] of [[0, 0], [1, 0.01], [2, 0.02], [55, 0.55], [100, 1]]) {

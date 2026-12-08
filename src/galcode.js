@@ -2536,8 +2536,10 @@ async function compileStory(story, manifest, outDir, flags) {
 
   // 按现有 story.bgm[] 格式写入配乐时间表，使用相对于工程目录的路径。
   // 保留旧的顶层 BGM 条目，但不重复混入已经由编译器生成的事件。
+  // 用成片总时长（含片尾 wait）而不是内容时长：脚本结尾的 `bgm:none -enter=2000`
+  // 之后还有 3 秒片尾，淡出尾巴必须落在成片里，否则最后一句台词期间配乐就提前淡没了。
   const derivedBgm = finalizeBgmSchedule(bgmSchedule, {
-    totalSec: story._contentDurationSec || story.durationSec || clockMs / 1000
+    totalSec: story._totalDurationSec || story.durationSec || clockMs / 1000
   });
   story.bgm = mergeBgmEntries(derivedBgm, story.bgm || []);
 

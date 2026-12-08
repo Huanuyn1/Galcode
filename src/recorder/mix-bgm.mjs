@@ -1,13 +1,13 @@
 import fs from "node:fs/promises";
 import fssync from "node:fs";
 import path from "node:path";
-import { probeAudioChannels, probeMediaSeconds, runFfmpeg } from "./ffmpeg.mjs";
+import { probeAudioChannels, probeAudioSampleRate, probeMediaSeconds, runFfmpeg } from "./ffmpeg.mjs";
 
 // 录制只采集画面，BGM 通过编译时生成的 story.bgm[] 在录完后混入。
 // 按视频时长补静音或裁切，封装时使用 `-c:v copy -c:a aac`，不重编码画面。
 // `offsetSec` 是源文件内的读取位置（`atrim`），`startSec` 是成片里的入场时间（`adelay`）。
 
-export function buildBgmMixPlan(entries, videoSec, { channels = 1 } = {}) {
+export function buildBgmMixPlan(entries, videoSec, { channels = 1, sampleRate = 44100 } = {}) {
   const filterParts = [];
   const inputFiles = [];
   const labels = [];
@@ -47,7 +47,9 @@ export function buildBgmMixPlan(entries, videoSec, { channels = 1 } = {}) {
   // 基轨与配乐使用相同的声道布局，避免 amix 自动转换声道时改变量级。
   // 实测单声道基轨加立体声配乐约增加 1.7 dB；反过来约降低 3.0 dB。
   const layout = Number(channels) >= 2 ? "stereo" : "mono";
-  filterParts.push(`anullsrc=r=44100:cl=${layout},atrim=0:${exact},asetpts=PTS-STARTPTS[bgmbase]`);
+  // 采样率同理：基轨固定 44.1k 会把 48k 的配乐重采样掉。
+  const rate = Number(sampleRate) > 0 ? Math.round(Number(sampleRate)) : 44100;
+  filterParts.push(`anullsrc=r=${rate}:cl=${layout},atrim=0:${exact},asetpts=PTS-STARTPTS[bgmbase]`);
   filterParts.push(
     `[bgmbase]${mixInputs}amix=inputs=${labels.length + 1}:duration=longest:normalize=0,` +
     `apad=whole_dur=${exact},atrim=0:${exact}[aout]`
@@ -96,9 +98,10 @@ export async function mixBgm(projectDir, videoOut, {
   // total is the fallback when ffprobe is unavailable.
   const probed = await probeMediaSeconds(videoOut, ffprobe);
   const videoSec = probed || Number(story._totalDurationSec || story.durationSec || 60);
-  // 按实际配乐的声道数建立静音基轨。
+  // 按实际配乐的声道数与采样率建立静音基轨。
   const channels = await probeAudioChannels(entries[0].src, ffprobe);
-  const plan = buildBgmMixPlan(entries, videoSec, { channels });
+  const sampleRate = await probeAudioSampleRate(entries[0].src, ffprobe);
+  const plan = buildBgmMixPlan(entries, videoSec, { channels, sampleRate });
   if (!plan) return { mixed: false, reason: "empty-plan" };
 
   const tmpOut = videoOut.replace(/\.mp4$/i, "") + ".bgm-tmp.mp4";

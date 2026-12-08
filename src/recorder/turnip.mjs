@@ -19,9 +19,9 @@ import os from "node:os";
 
 export const TURNIP_ICD_ENV = "VK_DRIVER_FILES";
 
-// Turnip 构建的常见落地位置。用户手工装的、我们引导装的都覆盖。
+// Turnip 构建的常见落地位置。其它位置用 GALCODE_TURNIP_ICD 显式指定，
+// 不在这里写死某台机器的路径。
 const DEFAULT_ICD_CANDIDATES = [
-  "/root/workspace/turnip-kgsl/icd/freedreno_kgsl.json",
   "/usr/local/share/vulkan/icd.d/freedreno_kgsl.json",
   path.join(os.homedir(), ".local/share/vulkan/icd.d/freedreno_kgsl.json")
 ];

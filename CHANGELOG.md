@@ -16,13 +16,21 @@
 
 - 修复 `deterministic` 模式下字幕逐字淡入与画面不同步：WebGAL 的每个字是一个 `<span>`，靠 CSS `animation: TextDelayShow` + inline `animation-delay` 淡入，**CSS 动画走真实时间轴，不随虚拟帧时钟**。慢机上（llvmpipe 每帧真实耗时约为虚拟帧的 17 倍）字幕会超前十几倍，快机上几乎贴合——所以这不是 GPU 缺陷，而是虚拟时钟只接管了 rAF。
 - `vt-policy.mjs` 的 `installExternalFrameClock` 现在会在每帧 rAF drain 之后、`waitForPaint` 之前，把当前所有 `TextDelayShow` 动画的 `currentTime` 对齐到虚拟时钟（首次见到某个 animation 时先 `pause()`）。定位字符 span 用的是四个选择器并列——WebGAL 的 CSS Modules 会把可读类名哈希成 `css-18lms89`，真正留在 DOM 里的字面量只有手写的 `Textelement_start`（**大写 T**），只用 `[class*='textElement']` 会零命中，同步逻辑等于没启用。
-- 字幕批次判定改为**动画对象身份**（`WeakSet` 记录本批的 animation 对象）：原先用 `textContent + startTime` 拼字符串 key，重建同一句文本时会被误判成同一批、继承旧起点，慢机上出现跳变。
+- 虚拟起点按**动画对象**记（`WeakMap`）：每个 `TextDelayShow` 动画第一次被看到时记住当时的虚拟时间，之后 `currentTime = 虚拟现在 - 自己的起点`。WebGAL 的 `animation-delay` 是相对「这一段文字出现的时刻」算的（拼接对话里新一段的 delay 从 0 重新算），所以后出现的动画必须有自己的起点；用文字内容当 key 会把重建的同一句文本误判成同一批。
 
 ### 录制（BGM 后混）
 
 - 场景级 BGM 现在能在录制结束后自动混入，且**不重编码视频**（`-c:v copy`）：`compileStory` 用同一批事件既产出 WebGAL 的 `bgm:` 指令、又产出 `story.bgm[]` 时间表（新增 `src/bgm-timeline.mjs`），两者不会漂移；`bgm:none` 与 `stop: true` 都记为停播点，同一文件停后再播是两条独立条目。
-- `mix-bgm.mjs` 修了两处错误：源内偏移（`atrim`）与成片时间轴入场（`adelay`）此前混为一谈，导致 BGM 从第 0 秒就铺满；`amix` 默认按输入数量归一化并在最短输入结束时截断，导致后半段无声。现在每轨 `atrim` 取源内区间、`adelay` 放入场时间、`apad` 补到全长，`amix=...:normalize=0:dropout_transition=0`，末尾再按成片时长精确裁齐。
+- `mix-bgm.mjs` 修了两处错误：源内偏移（`atrim`）与成片时间轴入场（`adelay`）此前混为一谈，导致 BGM 从第 0 秒就铺满；`amix` 默认按输入数量归一化并在最短输入结束时截断，导致后半段无声。现在每轨 `atrim` 取源内区间、`adelay` 放入场时间、`apad` 补到全长，`amix=...:normalize=0`，末尾再按成片时长精确裁齐。
 - 编译产物里的 BGM 引用改为工程相对路径（`game/bgm/<name>`），不再把宿主机绝对路径写进 `story.json`，编译目录拷到别的设备仍然有效。
+
+### 修复（#9 审阅）
+
+- **停播淡出不再提前**：`bgm:none -enter=N` 在 WebGAL 里是从指令那一刻起再淡出 N 秒，此前时间表把 `endSec` 定在停播点、淡出又落在窗口最后 N 秒，成片里配乐会比预览早 N 秒淡完（片尾尤其明显：脚本结尾是 `bgm:none -enter=2000` + `wait:3000`）。现在 `endSec` 是真正无声的时刻，淡出起点正好落在停播指令上；时间表按成片总时长收尾，尾巴才落得进片尾 3 秒。被新曲目顶掉时仍然硬切。
+- **字幕虚拟起点按动画对象记**：原先整批共用一个起点，只要旧批次的动画对象还活着就沿用。换句时新旧动画同时在 DOM 里会让新句直接跳过淡入，旧句被清掉后起点又重置成「现在」，已显示的字会重播一次淡入。
+- Turnip 的内置 ICD 候选去掉 `/root/workspace/turnip-kgsl/icd/` 这条某台机器上的路径，其它位置用 `GALCODE_TURNIP_ICD` 指定。
+- `GALCODE_GPU=turnip` 配 `--browser-url` 时打印一行说明：渲染由外部浏览器负责，本次不启用 Turnip 也不校验 renderer（原先会静默忽略）。
+- BGM 静音基轨改用配乐的采样率（新增 `probeAudioSampleRate`），此前固定 44.1k，会把 48k 的配乐重采样掉。
 
 
 ## [1.2.0] — 2026-12-02

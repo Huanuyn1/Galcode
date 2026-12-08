@@ -43,41 +43,79 @@ export function bgmVolumePercent(value) {
   return Math.max(0, Math.min(raw, 100));
 }
 
-// 把播放、停播事件整理成成片时间轴上的区间。新的播放事件结束上一段；
-// 同一文件停止后再播会生成两个独立区间，不按文件名去重。
+// 把播放、停播事件整理成成片时间轴上的区间。收尾规则与 WebGAL 对齐：
+//   - `bgm:none -enter=N`：从指令那一刻起再淡出 N 秒才真正无声，区间必须覆盖这段尾巴；
+//   - 被新曲目顶掉：在切换点硬切，不留尾巴；
+//   - 一直没停：播到成片结尾，并按默认时长淡出。
+// endSec 因此是「真正无声的时刻」，mix-bgm.mjs 把淡出放在窗口最后 fadeOut 秒，
+// 起点正好落在停播指令上。同一文件停止后再播会生成两个独立区间，不按文件名去重。
 export function finalizeBgmSchedule(schedule, { totalSec, fadeOut = DEFAULT_BGM_FADE_OUT } = {}) {
   const end = Math.max(0, Number(totalSec) || 0);
   const events = [...(schedule?.events || [])].sort((a, b) => a.atSec - b.atSec);
   const entries = [];
   let current = null;
 
-  const close = (atSec, tailFadeOut) => {
+  const close = (cutAtSec = null) => {
     if (!current) return;
-    current.endSec = Math.max(current.startSec, Math.min(atSec, end));
-    if (tailFadeOut != null) current.fadeOut = Math.max(0, Number(tailFadeOut) || 0);
-    entries.push(current);
+    const startSec = current.startSec;
+    let audibleEnd;
+    let tail;
+    if (current.stopAt == null) {
+      // 还没收到停播指令：要么被新曲目硬切，要么一直播到成片结尾。
+      audibleEnd = cutAtSec == null ? end : cutAtSec;
+      tail = cutAtSec == null ? fadeOut : 0;
+    } else {
+      // 停播指令之后继续淡出；被新曲目提前顶掉时，尾巴在切换点截断。
+      audibleEnd = current.stopAt + current.stopFadeOut;
+      tail = current.stopFadeOut;
+      if (cutAtSec != null && cutAtSec < audibleEnd) {
+        audibleEnd = cutAtSec;
+        tail = Math.max(0, cutAtSec - current.stopAt);
+      }
+    }
+    audibleEnd = Math.min(audibleEnd, end);
+    if (current.stopAt != null) {
+      // 淡出从停播点开始；成片放不下整段尾巴时按可用长度收缩。
+      tail = Math.max(0, audibleEnd - current.stopAt);
+    } else {
+      tail = Math.min(tail, Math.max(0, audibleEnd - startSec));
+    }
+    entries.push({
+      assetName: current.assetName,
+      assetPath: current.assetPath,
+      startSec,
+      endSec: Math.max(startSec, audibleEnd),
+      offsetSec: current.offsetSec,
+      volume: current.volume,
+      fadeIn: current.fadeIn,
+      fadeOut: Math.max(0, tail)
+    });
     current = null;
   };
 
   for (const event of events) {
     if (event.kind === "stop") {
-      close(event.atSec, event.fadeOut);
+      // 重复的停播指令不改动已经开始的淡出。
+      if (current && current.stopAt == null) {
+        current.stopAt = event.atSec;
+        current.stopFadeOut = Math.max(0, Number(event.fadeOut) || 0);
+      }
       continue;
     }
     // 切换曲目不交叉淡化：上一段在下一段开始时结束。
-    close(event.atSec, 0);
+    close(event.atSec);
     current = {
       assetName: event.assetName,
       assetPath: event.assetPath || "",
       startSec: event.atSec,
-      endSec: end,
       offsetSec: event.offsetSec || 0,
       volume: event.volume,
       fadeIn: event.fadeIn,
-      fadeOut
+      stopAt: null,
+      stopFadeOut: 0
     };
   }
-  close(end, fadeOut);
+  close();
 
   return entries.filter((entry) => entry.endSec - entry.startSec > 0.001);
 }
