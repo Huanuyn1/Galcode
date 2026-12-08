@@ -84,6 +84,63 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
     window.clearTimeout = (id) => timers.delete(id);
     window.clearInterval = (id) => timers.delete(id);
 
+    // 确定性录制的逐字淡入：CSS 动画默认跟浏览器的实际时钟走。
+    // 改为按「当前虚拟时间减去该动画第一次被看到时的虚拟时间」推进 currentTime。
+    // 浏览器会自行应用 animationDelay，不能在这里再减一次。
+    const TEXT_ANIMATION_NAME = "TextDelayShow";
+    // 起点按动画对象记，不整批共用：WebGAL 的 animation-delay 是相对「这一段文字出现的
+    // 时刻」算的（拼接对话里新一段的 delay 从 0 重新算），所以后出现的动画必须有自己的起点。
+    // 用对象身份而不是文字内容：重建同一句文本会得到新的动画对象，不能被当成同一批。
+    const textStartMs = new WeakMap();
+
+    // 只找字幕框相关元素，避免逐帧扫描整页。
+    //
+    // WebGAL 样式生成的类名可能被哈希化，如 `css-18lms89`。
+    // IMSSTextbox.tsx 与 StandardTextbox.tsx 手动追加的 `Textelement_start` 则仍在 DOM 中。
+    // 注意大写 T；大小写敏感的 `[class*="textElement"]` 会漏掉这个类名。
+    const TEXT_SELECTOR = [
+      ".Textelement_start",
+      ".TextBox_textElement_start",
+      "[class*='Textelement']",
+      "[class*='textElement']"
+    ].join(", ");
+
+    function collectTextAnimations() {
+      const found = [];
+      const elements = document.querySelectorAll(TEXT_SELECTOR);
+      for (const element of elements) {
+        let animations;
+        try {
+          animations = element.getAnimations ? element.getAnimations() : [];
+        } catch {
+          continue;
+        }
+        for (const animation of animations) {
+          if (animation.animationName && animation.animationName !== TEXT_ANIMATION_NAME) continue;
+          found.push({ element, animation });
+        }
+      }
+      return found;
+    }
+
+    function syncTextAnimations(virtualNowMs) {
+      for (const { animation } of collectTextAnimations()) {
+        try {
+          let startMs = textStartMs.get(animation);
+          if (startMs === undefined) {
+            // 第一次见到这个动画：记住虚拟起点，并停掉真实时钟驱动。
+            startMs = virtualNowMs;
+            textStartMs.set(animation, startMs);
+            animation.pause();
+          }
+          // currentTime 从动画自身起点计时；动画延迟由浏览器处理，这里不重复扣除。
+          animation.currentTime = Math.max(0, virtualNowMs - startMs);
+        } catch {
+          // 跳过非 CSS 动画或已脱离文档的节点。
+        }
+      }
+    }
+
     window.__galcodeTickFrame = (waitForPaint) => {
       virtualMs += frameMs * clockScale;
       const stamp = perfBase + virtualMs;
@@ -165,6 +222,9 @@ export async function installExternalFrameClock(page, frameMs, { profile = false
         s.total += realPerformanceNow() - tickStart;
         if (cbTime > s.max) s.max = cbTime;
       }
+      // 取帧前按虚拟时间同步逐字动画。否则同一虚拟帧的字幕进度会随真实录制速度变化。
+      syncTextAnimations(virtualMs);
+
       if (waitForPaint) return window.__galcodeWaitForPaint();
     };
 

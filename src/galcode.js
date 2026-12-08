@@ -15,6 +15,14 @@ import { ensurePixiLive2DPatch } from "./live2d-lib-patch.mjs";
 import { applyGazeDirection } from "./gaze.mjs";
 import { inspectCharaDirecting, resolveLive2DFigure, summarizeDirecting } from "./live2d-directing.mjs";
 import { applyStoryTiming, timedActionMs } from "./story-timing.mjs";
+import {
+  createBgmSchedule,
+  finalizeBgmSchedule,
+  mergeBgmEntries,
+  bgmVolumePercent,
+  recordBgmPlay,
+  recordBgmStop
+} from "./bgm-timeline.mjs";
 import { readGalcodeVersion } from "./dsh-profile.mjs";
 
 // Cross-platform helpers.  Code is shared across macOS / Linux / Windows;
@@ -2468,7 +2476,12 @@ async function compileStory(story, manifest, outDir, flags) {
   if (flags.filmMode) sceneText.push("filmMode:enable;");
 
   let firstScene = true;
+  // 后混时间表与 WebGAL 的 `bgm:` 指令来自同一组事件。
+  // `clockMs` 与 buildStoryTiming 一致：只有动作的时长会推进故事时间。
+  const bgmSchedule = createBgmSchedule();
+  let clockMs = 0;
   for (const scene of story.scenes) {
+    const sceneStartSec = clockMs / 1000;
     sceneText.push("");
     sceneText.push(`; Scene: ${scene.title}`);
 
@@ -2492,22 +2505,43 @@ async function compileStory(story, manifest, outDir, flags) {
     }
     if (scene.bgmAssetId) {
       const name = await copyAssetForWebGAL(assetMap.get(scene.bgmAssetId), gameDir, "bgm", copied);
-      if (name) sceneText.push(`bgm:${escapeCommandValue(name)} -volume=55 -enter=1800;`);
+      if (name) {
+        sceneText.push(`bgm:${escapeCommandValue(name)} -volume=55 -enter=1800;`);
+        recordBgmPlay(bgmSchedule, {
+          assetName: name,
+          assetPath: `game/bgm/${name}`,
+          atSec: sceneStartSec,
+          volume: 55,
+          fadeIn: 1.8
+        });
+      }
     }
 
     for (const action of scene.actions || []) {
-      const line = await compileAction(action, assetMap, gameDir, copied);
+      const atSec = clockMs / 1000;
+      const line = await compileAction(action, assetMap, gameDir, copied, { bgmSchedule, atSec });
       if (line) sceneText.push(line);
+      clockMs += timedActionMs(action);
     }
   }
 
   sceneText.push("bgm:none -enter=2000;");
+  recordBgmStop(bgmSchedule, { atSec: clockMs / 1000, fadeOut: 2 });
   sceneText.push("wait:3000;");
   sceneText.push("end;");
 
   await fs.writeFile(path.join(gameDir, "scene", "start.txt"), `${sceneText.join("\n")}\n`, "utf8");
 
   applyStoryTiming(story);
+
+  // 按现有 story.bgm[] 格式写入配乐时间表，使用相对于工程目录的路径。
+  // 保留旧的顶层 BGM 条目，但不重复混入已经由编译器生成的事件。
+  // 用成片总时长（含片尾 wait）而不是内容时长：脚本结尾的 `bgm:none -enter=2000`
+  // 之后还有 3 秒片尾，淡出尾巴必须落在成片里，否则最后一句台词期间配乐就提前淡没了。
+  const derivedBgm = finalizeBgmSchedule(bgmSchedule, {
+    totalSec: story._totalDurationSec || story.durationSec || clockMs / 1000
+  });
+  story.bgm = mergeBgmEntries(derivedBgm, story.bgm || []);
 
   // Resolve and copy BGM assets into the game directory
   if (story.bgm) {
@@ -2522,7 +2556,10 @@ async function compileStory(story, manifest, outDir, flags) {
       if (bgm.assetPath && fssync.existsSync(bgm.assetPath)) {
         const bgmTarget = path.join(gameDir, "bgm", path.basename(bgm.assetPath));
         try { await fs.copyFile(bgm.assetPath, bgmTarget); } catch {}
-        bgm._copiedPath = bgmTarget;
+        // 使用工程相对路径，使编译产物复制到另一台设备后仍能读取配乐。
+        if (!bgm.assetName) bgm.assetName = path.basename(bgm.assetPath);
+        bgm.assetPath = `game/bgm/${path.basename(bgm.assetPath)}`;
+        bgm._copiedPath = bgm.assetPath;
       }
     }
   }
@@ -2550,7 +2587,7 @@ async function compileStory(story, manifest, outDir, flags) {
   }
 }
 
-async function compileAction(action, assetMap, gameDir, copied) {
+async function compileAction(action, assetMap, gameDir, copied, context = {}) {
   if (action.type === "figure") {
     // 移除角色：character 或 assetId 为 "none"
     if (!action.character || action.character === "none" || action.assetId === "none") {
@@ -2593,8 +2630,25 @@ async function compileAction(action, assetMap, gameDir, copied) {
     return `wait:${ms} -nobreak;`;
   }
   if (action.type === "bgm") {
+    const fadeMs = Math.max(0, Number(action.fadeIn ?? action.enter ?? 1200) || 0);
+    const fadeSec = fadeMs / 1000;
+    // 显式生成停播指令。`-enter` 大于 0 时淡出，等于 0 时立即停止。
+    if (action.assetId === "none" || action.stop === true) {
+      recordBgmStop(context.bgmSchedule, { atSec: context.atSec, fadeOut: fadeSec });
+      return `bgm:none -enter=${fadeMs};`;
+    }
     const name = await copyAssetForWebGAL(assetMap.get(action.assetId), gameDir, "bgm", copied);
-    return name ? `bgm:${escapeCommandValue(name)} -volume=${Number(action.volume || 55)} -enter=1200;` : null;
+    if (!name) return null;
+    const volume = bgmVolumePercent(action.volume);
+    recordBgmPlay(context.bgmSchedule, {
+      assetName: name,
+      assetPath: `game/bgm/${name}`,
+      atSec: context.atSec,
+      volume,
+      fadeIn: fadeSec,
+      offsetSec: Number(action.offsetSec || action.startSec || 0) || 0
+    });
+    return `bgm:${escapeCommandValue(name)} -volume=${volume} -enter=${fadeMs};`;
   }
   if (action.type === "background") {
     const name = await copyAssetForWebGAL(assetMap.get(action.assetId), gameDir, "background", copied);

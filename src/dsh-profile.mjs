@@ -561,6 +561,11 @@ export async function doctorDsh(options = {}) {
   const recorderBrowser = await recorderBrowserStatus();
   push("Recorder browser (chrome-headless-shell)", recorderBrowser.detail, recorderBrowser.ok, true);
 
+  // 容器内的 Turnip + KGSL 让随附的无头浏览器直接使用手机 GPU，不必借助 ADB/CDP。
+  // 这条路径需要单独准备驱动，因此单列检查结果。
+  const turnip = await probeTurnipBackend();
+  push("Hardware GPU (GALCODE_GPU=turnip)", turnip.detail, turnip.ok, true);
+
   console.log("Galcode Doctor");
   console.log(`Root: ${PACKAGE_ROOT}`);
   for (const row of rows) {
@@ -589,6 +594,17 @@ function probeCommand(command, args) {
     child.on("error", () => resolve(""));
     child.on("exit", (code) => resolve(code === 0 ? text.split(/\r?\n/)[0] || command : ""));
   });
+}
+
+// 为 `galcode doctor` 汇报容器内的 Turnip 状态。只检查 ICD 和 /dev/kgsl-3d0，不启动浏览器。
+async function probeTurnipBackend() {
+  try {
+    const { describeTurnipBackend, turnipBackendAvailable } = await import("./recorder/turnip.mjs");
+    const detail = describeTurnipBackend();
+    return { ok: turnipBackendAvailable(), detail };
+  } catch (error) {
+    return { ok: false, detail: `check failed: ${String(error?.message || error)}` };
+  }
 }
 
 function run(command, args, options = {}) {
