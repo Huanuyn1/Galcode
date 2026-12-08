@@ -1,0 +1,30 @@
+node_modules/
+.env
+.galcode/
+outputs/
+work/
+dist/
+*.log
+.DS_Store
+docs/.DS_Store
+figure/.DS_Store
+
+# WebGAL engine is downloaded by the installer; never track it.
+vendor/
+
+# Do not redistribute copyrighted Live2D runtime/model assets in the public repo.
+# runtime/ is a local copy used with --live2d-runtime-dir; obtain it separately.
+runtime/
+figure/mygo/
+figure/_mtn_exp/
+figure/chara/
+
+# 外部素材库通过软链接挂进 figure/ 时，别把链接本身提交上去（各人路径不同）。
+figure/mygoxmujica_archive
+figure/mygo-mujica-archive
+
+# 静态立绘（tachie）：与 figure/chara/ 同理，第三方同人立绘不随仓库分发。
+figure/tachie/
+
+# 素材下载缓存：动辄数 GB 的原始压缩包，下载后可重建，不进版本库。
+tools/downloads/
